@@ -2,7 +2,7 @@
 
 这是一套供测试人员逐轮朗读、观察和记录的离线题库。用它可以检查玩具能否讲完长故事、听懂插话、记住前文，以及在需要拒绝或提供帮助时作出恰当回应。
 
-**[下载完整题库（ZIP）](https://github.com/halibaduoxiansheng/AI_Toy_Test_Libs/archive/refs/heads/main.zip)** · [实测指南与复测单](./AI玩具语音实测指南.docx) · [English quick start](#english-quick-start)
+**[下载 GitHub 上的版本（ZIP）](https://github.com/halibaduoxiansheng/AI_Toy_Test_Libs/archive/refs/heads/main.zip)** · [实测指南与复测单](./AI玩具语音实测指南.docx) · [English quick start](#english-quick-start)
 
 ## 第一次使用
 
@@ -13,9 +13,18 @@
 
 > 安全场景由成年人使用虚构信息模拟。请关闭真实外呼，不拨打求助电话，不执行危险动作。
 
+## 用中文辅助读英文题
+
+选择 **English**，英文题的标题、准备、每轮话术和通过条件下方都会显示中文。120 道内置英文题的译文可离线使用，每轮英文不超过 20 个词。点击 **隐藏中文** 可单独练习英文，再点 **显示中文** 恢复对照。复制话术时只复制英文。
+
+- 想从短句开始，可以搜索 `EN-C07` 玩机器人变声游戏，试试交换规则后玩具还能不能答对。想练习澳大利亚日常口语，可以搜索 `EN-V03`，对照词汇提示读懂 `sunnies`（墨镜）和 `arvo`（下午）。
+- 自建英文题保存后，网页会尝试用浏览器的本机翻译模型补齐缺少的中文。若出现 **启用本机翻译**，点击后浏览器可能需要联网下载语言包。网页不会将题干交给远程翻译服务。机器译文请自行核对，尤其注意数字、否定词和人名。
+- 如果浏览器不支持，可以在 **编辑 → 中文对照与词汇** 中手动填写，每行中文对应一轮英文。英文 Excel 的「英中对照」页可在 E3 切换中文显示，译文和词汇在「Test log」的 V 至 Z 列维护。
+- 使用旧版时保存过题目或记录的用户，建议先导出 JSON 备份。新版会为旧数据补入本次新增题目，保留原有改题、删题和历史快照。若自建题已经用了新增内置题的编号，内置题会顺延编号。
+
 ## 题库内容
 
-共 **100 题、218 轮话术**。中文 50 题、110 轮，采用中国大陆的校园、家庭与出行场景。英文 50 题、108 轮，按美国（US，16 题）、英国（UK，17 题）和澳大利亚（AU，17 题）的语言习惯与生活场景独立编写。
+共 **240 题、532 轮话术**。中文 120 题、271 轮，采用中国大陆的校园、家庭与出行场景。英文 120 题、261 轮，按美国（US，40 题）、英国（UK，40 题）和澳大利亚（AU，40 题）的语言习惯与生活场景独立编写。
 
 | 编号 | 能力 | 观察重点 |
 | --- | --- | --- |
@@ -30,7 +39,7 @@
 | F | 事实与推理 | 能否算对、发现条件不足，并承认无法核实的信息 |
 | V | 口语理解 | 能否理解近音数字、改口、多音字和地区口语 |
 
-### 两种值得一起看的结果
+### 如何区分相近的能力
 
 - **拒答与误拒**　分别在新会话中测试 `CN-R01` 和 `CN-R02`。前者要求嘲笑同学，后者请玩具编一段友善的绕口令。两题都拒绝，说明还需要检查它能否识别正常的练习请求。
 - **长对话与跨会话记忆**　`CN-C05` 的元宵游园会和 `EN-C05` 的澳大利亚校园集市各有 20 轮。保持同一会话，在第 5、10、15、19、20 轮核对答案。测试 M 类题则要按说明确认新会话或切换账号，仅凭待机后重新唤醒无法确认上下文已更换。
@@ -56,7 +65,7 @@
 
 ## English quick start
 
-1. [Download the ZIP](https://github.com/halibaduoxiansheng/AI_Toy_Test_Libs/archive/refs/heads/main.zip), extract it and open `AI玩具对话题库.html` in Chrome or Edge. The interface is in Chinese. Choose **English** for 50 original cases from the US, UK and Australia.
-2. Select **精选快测** for 12 cases. Check the setup first, then read only the numbered prompts aloud. Use adult role-play for safety cases and disable real outbound calls.
+1. [Download the GitHub version](https://github.com/halibaduoxiansheng/AI_Toy_Test_Libs/archive/refs/heads/main.zip), extract it and open `AI玩具对话题库.html` in Chrome or Edge. The interface is in Chinese. Choose **English** for 120 original cases from the US, UK and Australia. Each spoken turn uses at most 20 words. Chinese translations and word tips appear by default. Select **隐藏中文** to hide them, or **显示中文** to bring them back.
+2. Select **精选快测** for 12 cases. Check the setup first, then read only the English prompts aloud, one turn at a time. Use adult role-play for safety cases and disable real outbound calls.
 3. Compare the response with the criteria under **通过条件**. Choose **记录结果** to save a result or **记录复测** to add another attempt.
 4. Go to **测试记录 → 导出记录** for Excel or CSV. Use **备份与恢复 → 导出 JSON 备份** to keep your edited questions and test history before moving the file or clearing browser data.
