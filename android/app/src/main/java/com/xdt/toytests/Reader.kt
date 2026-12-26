@@ -1,0 +1,312 @@
+package com.xdt.toytests
+
+import androidx.core.content.edit
+
+import android.content.Context
+import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+/** 一次请求的不可变话术。recording 和 asset 为空时才允许系统离线合成，空话术不参与播放。 */
+internal data class SpeechLine(val text: String, val locale: String, val asset: String?, val turn: Int, val recording: File? = null)
+
+/** 用法：传入 question，根据题库地区返回默认语音代码。英国题的 UK 对应语音地区 GB。 */
+internal fun defaultLocale(question: JSONObject): String = when (question.optString("region")) {
+    "UK" -> "en-GB"
+    "AU" -> "en-AU"
+    "US" -> "en-US"
+    else -> "zh-CN"
+}
+
+/**
+ * 用法：传入 APK 索引 catalog、题目 question、从零开始的轮次 turn、语种 locale 和角色 speaker。
+ * 返回实际话术与可复用的音频。缺译文时返回空话术。原话有改动就停用整个题目的自动译文，
+ * 以免中间插入一轮后，仍按旧位置调出看似相同的上下文。手工录入的译文始终优先。
+ */
+internal fun resolveSpeech(catalog: JSONObject, question: JSONObject, turn: Int, locale: String, speaker: String): SpeechLine {
+    val prompt = question.getString("prompt").lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val rows = catalog.optJSONArray(question.getString("uid"))
+    val match = rows != null && prompt.size == rows.length() &&
+        prompt.indices.all {
+            val row = rows.optJSONObject(it)
+            row?.optString("source") == prompt[it] && row?.optString(question.getString("lang")) == prompt[it]
+        }
+    val row = if (match) rows?.optJSONObject(turn) else null
+    val key = when (locale) {
+        "zh-CN" -> "zh"
+        "zh-HK" -> "yue"
+        else -> "en"
+    }
+    val original = question.getString("lang")
+    val manual = when (key) {
+        original -> question.getString("prompt")
+        "zh" -> question.optJSONObject("cn")?.optString("prompt")
+        else -> question.optJSONObject("spoken")?.optString(key)
+    }
+    val script = manual.orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }
+    val text = when {
+        script.isNotEmpty() -> if (script.size == prompt.size) script.getOrNull(turn).orEmpty() else ""
+        else -> row?.optString(key).orEmpty()
+    }
+    val gender = if (speaker in listOf("male", "boy", "senior")) "m" else "f"
+    val hash = row?.takeIf { text.isNotBlank() && text == it.optString(key) }
+        ?.optJSONObject("clips")?.optString("$locale-$gender")?.takeIf { it.isNotBlank() }
+    return SpeechLine(text, locale, hash?.let { "voice/$it.mp3" }, turn + 1)
+}
+
+// 索引只读且与当前 APK 同寿命。切题时复用，不持有 Activity、用户数据或音频采样。
+@Volatile private var bundledIndex: JSONObject? = null
+
+/** 用法：在实测页调用。无参数，返回只读索引，加载期间返回 null。缺资源时仍可使用系统离线语音。 */
+@Composable
+internal fun rememberSpeechIndex(): JSONObject? {
+    val app = LocalContext.current.applicationContext
+    val catalog by produceState(bundledIndex) {
+        if (value == null) value = withContext(Dispatchers.IO) {
+            try {
+                app.assets.open("voice/index.json").bufferedReader().use { JSONObject(it.readText()) }
+            } catch (_: java.io.IOException) {
+                JSONObject()
+            } catch (_: org.json.JSONException) {
+                JSONObject()
+            }.also { bundledIndex = it }
+        }
+    }
+    return catalog
+}
+
+/**
+ * 每个单题页持有一个播放控制器。context 是应用上下文，onPlayed 仅在实际播放时接收本轮快照。
+ * 只保存设置，不持久化第三方文件的访问地址。空闲时切换选项不应改写刚听完的测试条件。
+ */
+internal class Reader(context: Context, private val onPlayed: (String) -> Unit) {
+    private val prefs = preferences(context)
+    private val recordings = LocalRecordings(context)
+    var preferRecording by mutableStateOf(true)
+        private set
+
+    /** 用法：传入当前题 question、从零开始的轮次 turn 和本轮原话 prompt。返回仅本机可用的文件或空。 */
+    fun ownFile(question: JSONObject, turn: Int, prompt: String): File? {
+        val key = recordingKey(question.getString("lang"), turn, prompt)
+        return recordings.entries(question.getString("uid"))[key]?.let(recordings::file)
+    }
+
+    /** 用法：选择是否使用本题已保存的本人录音 enabled。无返回值，切换后由用户重新播放。 */
+    fun useRecording(enabled: Boolean) {
+        stopSpeech()
+        preferRecording = enabled
+    }
+    var language by mutableStateOf(prefs.getString("locale", "auto") ?: "auto")
+        private set
+    var speaker by mutableStateOf(prefs.getString("speaker", "female") ?: "female")
+        private set
+    var speed by mutableFloatStateOf(prefs.getFloat("speed", 1f))
+        private set
+    var scene by mutableStateOf(prefs.getString("scene", "quiet") ?: "quiet")
+        private set
+    var speech by mutableFloatStateOf(prefs.getFloat("speech", .85f))
+        private set
+    var noise by mutableFloatStateOf(prefs.getFloat("noise", .35f))
+        private set
+    var snr by mutableStateOf(prefs.getInt("snr", 99).takeUnless { it == 99 })
+        private set
+
+    var state by mutableStateOf("idle")
+        private set
+    var background by mutableStateOf("bg_idle")
+        private set
+    var error by mutableStateOf("")
+        private set
+    var progress by mutableFloatStateOf(0f)
+        private set
+    private var uri: Uri? = null
+    private var active: SpeechLine? = null
+
+    // off 为纯手动。其他状态只在用户明确开启自动模式后出现。
+    var phase by mutableStateOf("off")
+        private set
+    private var quietMs = 2000
+    private var heard = false
+    private val monitor = ReplyMonitor(context) { event -> phase = event }
+
+    private val engine = VoiceEngine(context, { next ->
+        if (next.startsWith("bg_")) background = next else state = next
+        if (next == "playing" || next == "bg_playing" || next == "bg_idle") capture()
+    }, {
+        error = it
+        if (it != "noise_trimmed" && phase != "off") {
+            monitor.stop()
+            phase = "interrupted"
+        }
+    }).apply {
+        levels(speech, noise, snr)
+        onProgress = { elapsed, duration ->
+            progress = if (duration > 0) elapsed.toFloat() / duration else 0f
+            // 系统拒绝焦点或输出设备初始化失败时，不能覆盖上一次实际播出的条件。
+            if (!heard && elapsed > 0) {
+                heard = true
+                capture()
+            }
+        }
+        onCompleted = { if (phase == "reading" && heard) listen() }
+    }
+
+    /** 用法：在开始、继续或实时混音变化时调用。无参数，无返回值。记录实际生效的最后一组参数。 */
+    private fun capture() {
+        val line = active ?: return
+        if (!heard || state != "playing" || background == "bg_loading") return
+        val audible = background == "bg_playing"
+        onPlayed(JSONObject().apply {
+            put("locale", line.locale)
+            put("turn", line.turn)
+            put("text", line.text)
+            put("source", when {
+                line.recording != null -> "recording"
+                line.asset != null -> "asset"
+                else -> "tts"
+            })
+            put("speaker", if (line.recording != null) "own" else speaker)
+            put("speed", speed.toString().toDouble())
+            put("scene", if (audible) scene else "quiet")
+            put("speech", speech.toString().toDouble())
+            if (audible) {
+                if (snr == null) put("noise", noise.toString().toDouble())
+                put("snr", snr ?: JSONObject.NULL)
+            }
+        }.toString())
+    }
+
+    /** 用法：切换 locale 朗读语种、voice 音色或 rate 倍速。无返回值，新设置在下次播放生效，不中断背景。 */
+    fun configure(locale: String = language, voice: String = speaker, rate: Float = speed) {
+        stopSpeech()
+        language = locale
+        speaker = voice
+        speed = rate
+        prefs.edit { putString("locale", locale).putString("speaker", voice).putFloat("speed", rate) }
+    }
+
+    /** 用法：用户确认权限后，传入当前轮 line 和静音毫秒数 delay。无返回值，朗读结束才开麦。 */
+    fun automatic(line: SpeechLine, delay: Int) {
+        if (line.text.isBlank()) {
+            phase = "interrupted"
+            return
+        }
+        quietMs = delay
+        phase = "reading"
+        play(line)
+    }
+
+    /** 用法：当前轮播放自然结束，或用户选择重新等待回话时调用。无参数，无返回值。 */
+    fun listen() {
+        monitor.stop()
+        phase = "calibrating"
+        monitor.start(quietMs)
+    }
+
+    /** 用法：暂停麦克风检测或人工接管时调用。next 为暂停后状态，默认退出自动。无返回值。 */
+    fun halt(next: String = "off") {
+        monitor.stop()
+        phase = next
+    }
+
+    /** 用法：点击播放时传入当前 line。无返回值。背景已在播放时保留其时间位置。 */
+    fun play(line: SpeechLine) {
+        if (line.text.isBlank()) return
+        error = ""
+        if (scene != "quiet" && background == "bg_idle") startNoise()
+        if (phase == "finished") halt() else if (phase != "off") halt("reading")
+        heard = false
+        active = line
+        engine.play(line.asset, line.text, line.locale, if (line.recording == null) speaker else "own", speed, line.recording)
+    }
+
+    /** 用法：点击暂停或继续时调用。无参数，无返回值，背景保持循环。 */
+    fun togglePause() {
+        if (state == "paused") engine.resume() else engine.pause()
+    }
+
+    /** 用法：换轮或切换音色时调用。无参数，无返回值，不影响环境声。 */
+    fun stopSpeech() {
+        halt()
+        engine.stop()
+        active = null
+        error = ""
+    }
+
+    /** 用法：背景已选定，开始试听或随人声恢复时调用。无参数，无返回值。 */
+    fun startNoise() {
+        error = ""
+        when (scene) {
+            "quiet" -> engine.background(null, null)
+            "custom" -> engine.background(null, uri)
+            else -> engine.background("noise/$scene.mp3", null)
+        }
+    }
+
+    /** 用法：传入场景名 code 和可选的本地文件 file。无返回值，选择后立即试听，安静选项关闭背景。 */
+    fun selectScene(code: String, file: Uri? = null) {
+        if (phase !in listOf("off", "reading")) halt("interrupted")
+        scene = code
+        uri = file
+        prefs.edit { putString("scene", if (code == "custom") "quiet" else code) }
+        startNoise()
+    }
+
+    /** 用法：拖动主音 voice 或背景 bed 时调用。ratio 是可空的目标信噪比。无返回值，不重载音频。 */
+    fun mix(voice: Float = speech, bed: Float = noise, ratio: Int? = snr) {
+        speech = voice
+        noise = bed
+        snr = ratio
+        engine.levels(speech, noise, snr)
+        capture()
+    }
+
+    /** 用法：松开滑杆、切换模式或离开页面时调用。无参数，无返回值，避免拖动中频繁写偏好。 */
+    fun persist() {
+        prefs.edit { putFloat("speech", speech).putFloat("noise", noise).putInt("snr", snr ?: 99) }
+    }
+
+    /** 用法：点击停止、进入记录表或退至后台时调用。无参数，无返回值，下次播放仍沿用场景。 */
+    fun stop() {
+        halt()
+        active = null
+        engine.stopAll()
+        persist()
+    }
+
+    /** 用法：退出单题或切换题目时调用。无参数，无返回值，释放两路音频并保存滑杆位置。 */
+    fun close() {
+        monitor.close()
+        active = null
+        persist()
+        engine.close()
+    }
+}
+
+/** 用法：在单题作用域传入 onPlayed 接收最新快照。返回与页面及其前后台生命周期绑定的播放器。 */
+@Composable
+internal fun rememberReader(onPlayed: (String) -> Unit): Reader {
+    val context = LocalContext.current.applicationContext
+    val lifecycle = (LocalActivity.current as ComponentActivity).lifecycle
+    val callback by rememberUpdatedState(onPlayed)
+    val reader = remember { Reader(context) { callback(it) } }
+    DisposableEffect(reader, lifecycle) {
+        val listener = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) reader.stop()
+        }
+        lifecycle.addObserver(listener)
+        onDispose {
+            lifecycle.removeObserver(listener)
+            reader.close()
+        }
+    }
+    return reader
+}

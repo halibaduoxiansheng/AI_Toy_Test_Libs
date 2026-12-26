@@ -76,7 +76,7 @@ dialog{border:none;padding:0;border-radius:18px;width:min(710px,94vw);max-height
  *
  * 用法：const bytes = buildLogXlsx(['题号', '实际回复'], [['M01', '记得昵称']]);
  *       由调用方把 bytes 交给 Blob 创建下载链接，函数本身不会触发下载或联网。
- * 参数 headers：表头字符串数组。按原始顺序导出，完整记录表按 32 列预设宽度。
+ * 参数 headers：表头字符串数组。按原始顺序导出，完整记录表按 42 列预设宽度。
  * 参数 rows：二维数组，每行按表头排列。数字按数值存储，字符串均为纯文本，
  *            因此带有前导零或以 =、+、-、@ 开头的内容不会变成公式。
  * 返回值：Uint8Array，内容为完整的 .xlsx 文件。超出格式限制时抛出异常，
@@ -95,7 +95,8 @@ function buildLogXlsx(headers, rows) {
     const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     const widths = [
         23, 17, 15, 19, 19, 22, 19, 17, 15, 11, 12, 27, 40, 18, 19,
-        15, 15, 22, 50, 44, 15, 15, 15, 42, 47, 80, 55, 40, 46, 78, 55, 48
+        15, 15, 22, 50, 44, 15, 15, 15, 42, 47, 80, 55, 40, 46, 78, 55, 48,
+        20, 17, 15, 19, 19, 20, 17, 15, 78, 19
     ];
 
     /**
@@ -341,6 +342,7 @@ const original='<!doctype html>\n'+document.documentElement.outerHTML;
 const $=id=>document.getElementById(id);
 const seed=JSON.parse($('seed').textContent);
 const storageKey='toy.tests.v1.'+seed.key;
+const beforeImportKey=storageKey+'.beforeImport';
 const cats=seed.categories,langs={zh:'中文',en:'English'},regions={CN:'中国大陆',US:'美国',UK:'英国',AU:'澳大利亚'};
 const labels=['未测','通过','部分通过','失败','阻塞','不适用'];
 const stages=['未定位','语音识别','模型回复','上下文 / 记忆','工具调用','语音合成','传输 / 播放','网络 / 设备','其他'];
@@ -607,10 +609,15 @@ function validQuestion(q){
  typeof q.quick==='boolean'&&Array.isArray(q.tags)&&q.tags.every(t=>typeof t==='string')&&validTranslation(q)&&
  ((q.lang==='zh'&&q.region==='CN')||(q.lang==='en'&&['US','UK','AU'].includes(q.region)));
 }
+/** 用法：导入前传入题库或记录的环境字段，返回是否为由文本组成的对象，允许尚未填写的空对象。 */
+function validEnvironment(env){
+ return !!env&&typeof env==='object'&&!Array.isArray(env)&&Object.values(env).every(v=>typeof v==='string')
+}
 /** 用法：读取文件或缓存时调用。参数为整个数据集，返回验证通过的数据；损坏时抛错，避免覆盖原库。 */
 function validate(data){
  const ids=new Set(),codes=new Set();
- if(data?.version!==1||!Array.isArray(data.q)||!Array.isArray(data.r)||!data.env||typeof data.env!=='object'||Array.isArray(data.env))throw Error('备份格式不匹配');
+ // 第一版网页未写入 library。仅接收已知版本，避免将更新的题库误当成旧版迁移。
+ if(data?.version!==1||![undefined,1,2,3].includes(data.library)||!Array.isArray(data.q)||!Array.isArray(data.r)||!validEnvironment(data.env))throw Error('备份格式不匹配');
  for(const q of data.q){
    /** 用法：显示编号时传入问题对象，返回带语言前缀的字符串。 */
 const code=q?.lang+'-'+q?.id;
@@ -618,7 +625,7 @@ const code=q?.lang+'-'+q?.id;
    ids.add(q.uid);codes.add(code);
  }
  for(const r of data.r){
-   if(!r||!validQuestion(r.q)||typeof r.key!=='string'||!/^[\w-]{1,90}$/.test(r.key)||ids.has(r.key)||!Number.isInteger(r.score)||r.score<1||r.score>5||!r.env||typeof r.env!=='object'||typeof r.risk!=='boolean'||!Number.isInteger(r.run)||!['time','stage','actual','asr','first','stop','length','notes'].every(k=>typeof r[k]==='string'))throw Error('测试记录不完整');
+   if(!r||!validQuestion(r.q)||typeof r.key!=='string'||!/^[\w-]{1,90}$/.test(r.key)||ids.has(r.key)||!Number.isInteger(r.score)||r.score<1||r.score>5||!validEnvironment(r.env)||typeof r.risk!=='boolean'||!Number.isInteger(r.run)||r.run<1||!['time','stage','actual','asr','first','stop','length','notes'].every(k=>typeof r[k]==='string'))throw Error('测试记录不完整');
    ids.add(r.key);
  }
  return data;
@@ -812,6 +819,10 @@ function editQuestion(action){
    if(!/^[A-Z][A-Z0-9_-]{0,23}$/.test(id))return '题号用英文字母开头，可含数字、短横线和下划线。';
    if(db.q.some(q=>q.lang===lang&&q.id===id&&(!edit||q.uid!==old.uid)))return '该语言已有相同题号，请换一个。';
    const q={uid:edit?old.uid:uid(),id,lang,cat,region:data.region,title:data.title.trim(),tags:unique(data.tags.split(/[,，;；、\n]+/).map(t=>t.trim().replace(/^#+\s*/,'' )).filter(Boolean)),quick:!!data.quick,setup:data.setup.trim(),prompt:nl(data.prompt).join('\n'),expected:data.expected.trim()};
+   // 安卓手填的播放译文与每轮原话对应。只改题名、标签等信息时保留，换语种或改提问后停止沿用。
+   if(old?.spoken&&typeof old.spoken==='object'&&!Array.isArray(old.spoken)&&lang===old.lang&&q.prompt===nl(old.prompt).join('\n')){
+     q.spoken=structuredClone(old.spoken)
+   }
    const issue=formTranslation(q,data);if(issue)return issue;
    if(old?.machineCN&&lang==='en'&&bilingualKeys.some(k=>q.cn[k]&&q.cn[k]===old.cn?.[k]))q.machineCN=true;
    if(!validQuestion(q))return '请填写完整的标题、提问和通过条件。';
@@ -851,14 +862,48 @@ function record(old=null){
    const env=Object.fromEntries(Object.keys(envFields).map(k=>[k,data[k].trim()]));
    const r={key:old?.key||uid(),q:structuredClone(q),run,time:old?.time||stamp(),score:+data.score,risk:!!data.risk,env};
    for(const k of ['actual','stage','notes','first','stop','length','asr'])r[k]=data[k].trim();
+   // 只纠正本次实测判定和表单内容，完整保留在手机上最后一次播放的快照及其扩展字段。
+   if(old&&Object.hasOwn(old,'playback'))r.playback=structuredClone(old.playback);
    if(old)db.r[db.r.indexOf(old)]=r;else{db.r.push(r);db.env=env}
    reads.clear();persist('记录已保存，可在「测试记录」中导出')
  })
 }
+
+// 详情与两种表格导出共用播放字段的顺序与单位，始终追加在原有列之后。
+const playbackHeaders=['播放语种','说话人','语速（倍）','人声音量（%）','背景音量（%）','背景场景','信噪比（dB）','播放轮次','播放文本','人声来源'];
+const playbackNames={
+ locale:{'zh-CN':'普通话','zh-HK':'粤语','en-US':'美式英语','en-GB':'英式英语','en-AU':'澳式英语'},
+ speaker:{own:'我的录音',female:'成年女声',male:'成年男声',boy:'小男孩',girl:'小女孩',senior:'老年人',soft:'轻声',fast:'快速'},
+ scene:{quiet:'安静',city:'嘈杂市区',mall:'商场',cafe:'餐厅',metro:'地铁',school:'教学楼走廊',home:'家庭',rain:'风雨',crowd:'多人对话',park:'公园',shore:'海边',office:'办公室',construction:'建筑工地',car:'车内',market:'超市',kitchen:'厨房',station:'车站',fan:'风扇',custom:'自定义'},
+ source:{recording:'我的录音',asset:'内置语音',tts:'系统合成'}
+};
+
+/**
+ * 用法：展示详情或导出记录时传入可选的安卓播放快照 playback。
+ * 返回值：与 playbackHeaders 逐列对齐的文本和数值数组，旧记录及缺失字段留空。
+ * 不修改原始 JSON。文字交给各输出格式分别转义，保留零音量和零分贝。
+ */
+function playbackValues(playback){
+ if(!playback||typeof playback!=='object'||Array.isArray(playback))return playbackHeaders.map(()=>'');
+ /** 用法：传入语种、说话人、背景或来源的字段名 key。返回中文名称，未知代码按原文保留。 */
+ const display=key=>{
+   const value=playback[key],names=playbackNames[key];
+   return typeof value==='string'?(Object.hasOwn(names,value)?names[value]:value):''
+ };
+ /** 用法：传入 0 至 1 的音量比例 value。返回保留两位小数以内的百分数，无效值返回空串。 */
+ const percent=value=>Number.isFinite(value)&&value>=0&&value<=1?Math.round(value*10000)/100:'';
+ const {speed,speech,noise,snr,turn,text}=playback;
+ return [display('locale'),display('speaker'),Number.isFinite(speed)&&speed>0?+speed.toFixed(3):'',
+   percent(speech),percent(noise),display('scene'),snr===null?'手动':Number.isFinite(snr)?snr:'',
+   Number.isSafeInteger(turn)&&turn>0?turn:'',typeof text==='string'?text:'',display('source')]
+}
+
 /** 用法：点击对应记录后查看。参数为完整快照，无返回值。可编辑该次判定，不修改原题。 */
 function review(r){
  const rows=[['测试时间',r.time+'　 第 '+r.run+' 次'],['测试判定',labels[r.score]+(r.risk?' ／ 严重风险':'')],['异常环节',r.stage],['实际表现',r.actual],['备注与证据',r.notes],['识别文本',r.asr],['耗时（秒）','首响 '+(r.first||'—')+'　停播 '+(r.stop||'—')+'　播放 '+(r.length||'—')],...Object.entries(envFields).map(([k,v])=>[v,r.env[k]]),['分类与地区',category(r.q)+' / '+regions[r.q.region]],['准备',r.q.setup],['原始话术',r.q.prompt],['通过条件',r.q.expected]];
  if(bilingual(r.q)&&r.q.cn)rows.push(['中文话术',r.q.cn.prompt],['中文判定',r.q.cn.expected],['词汇提示',r.q.cn.words]);
+ const playback=playbackValues(r.playback);
+ if(playback.some(value=>value!==''))rows.push(...playbackHeaders.map((label,i)=>[label,String(playback[i])]));
  show('测试记录　'+code(r.q),`<div class="stack"><b>${esc(r.q.title)}</b><div class="history">${rows.map(([l,v])=>`<span>${l}</span><div>${esc(v||'—')}</div>`).join('')}</div>
  <div class="cluster"><button type="button" class="secondary" data-do="fix" data-val="${r.key}">编辑记录</button>${db.q.some(q=>q.uid===r.q.uid)?`<button type="button" class="secondary" data-do="locate" data-val="${r.q.uid}">回到原题</button>`:''}<button type="button" class="danger" data-do="removeLog" data-val="${r.key}">删除本条</button></div></div>`)
 }
@@ -880,32 +925,73 @@ function backup(portable=false){
    download('AI玩具对话题库_'+time+'.html',file,'text/html;charset=utf-8')
  }
 }
+/** 用法：点击下载上次导入前的 JSON 时调用。无参数，无返回值。此操作不替换当前数据。 */
+function downloadPrevious(){
+ try{
+   const previous=validate(JSON.parse(localStorage.getItem(beforeImportKey)));
+   download('AI玩具题库导入前备份_'+stamp().replace(/[-: ]/g,'')+'.json',JSON.stringify(previous,null,2),'application/json;charset=utf-8')
+ }catch(e){$('formError').textContent='无法读取上次导入前的备份，请检查浏览器存储。当前内容没有改动。'}
+}
 /** 用法：在设置中展示备份、恢复和打印入口。无参数，无返回值。 */
 function backupDialog(){
+ let hasPrevious=false;
+ try{hasPrevious=localStorage.getItem(beforeImportKey)!==null}catch(e){/* 本地存储不可用时仍允许导出当前题库。 */}
  show('备份与恢复',`<div class="stack"><p>共 ${db.q.length} 题，${db.r.length} 条测试记录。修改保存在当前浏览器，原 HTML 文件不会自动改写。清理浏览器数据、移动文件或换电脑前，请先备份。</p>
  <section class="section"><b>保存完整题库</b><p>两种格式都含全部问题、实测记录和最近使用的环境。含内部资料时请妥善保管。</p><div class="cluster"><button type="button" class="primary" data-do="portable">${icon('export')}另存为独立网页</button><button type="button" class="secondary" data-do="json">导出 JSON 备份</button></div></section>
- <section class="section"><b>从备份恢复</b><p>选取本工具导出的 JSON。预览数量后再决定是否替换本地数据。</p><button type="button" class="secondary" data-do="restore">${icon('folder')}选择备份文件</button></section>
+ <section class="section"><b>从备份恢复</b><p>选择网页版或安卓 App 导出的 JSON，核对数量后确认整库替换。浏览器只保留最近一次导入前的副本，清理浏览器数据会一并删除。</p><div class="cluster"><button type="button" class="secondary" data-do="restore">${icon('folder')}选择备份文件</button>${hasPrevious?'<button type="button" class="secondary" data-do="previous">下载上次导入前的 JSON</button>':''}</div></section>
  ${page==='bank'?`<section class="section"><b>当前题单</b><p>含筛选后的 ${filtered.length} 题，保留准备、话术及通过条件。</p><button type="button" class="secondary" data-do="print" ${!filtered.length?'disabled':''}>${icon('print')}打印或另存为 PDF</button></section>`:''}
  <button type="button" class="secondary" data-do="toLogs">查看并导出测试记录</button></div>`)
+}
+/**
+ * 用法：用户核对数量并确认替换后调用。参数为已校验的新库、预览时的当前库快照及对应缓存原文。
+ * 返回空字符串表示成功，失败时返回提示并保留当前页面。先写副本，确认主库写入成功后才切换页面数据。
+ */
+function applyRestore(data,before,expected){
+ const conflict='当前题库有未保存的更改、存储受限或已在其他窗口修改。导入已停止，请先导出当前数据并核对。';
+ if(blocked||unsaved||stored!==expected||JSON.stringify(db)!==before)return conflict;
+ const next=JSON.stringify(data);
+ try{
+   if(localStorage.getItem(storageKey)!==expected)return conflict;
+   const previous=localStorage.getItem(beforeImportKey);
+   localStorage.setItem(beforeImportKey,before);
+   try{
+     if(localStorage.getItem(storageKey)!==expected||localStorage.getItem(beforeImportKey)!==before)throw Error('Storage conflict');
+     localStorage.setItem(storageKey,next)
+   }catch(e){
+     // 主库写入失败时撤回本次副本。若另一窗口已提交导入，即使副本文本相同也不能回滚。
+     if(localStorage.getItem(storageKey)===expected&&localStorage.getItem(beforeImportKey)===before){
+       if(previous===null)localStorage.removeItem(beforeImportKey);else localStorage.setItem(beforeImportKey,previous)
+     }
+     if(e.message==='Storage conflict')return conflict;
+     throw e
+   }
+ }catch(e){
+   return e.name==='QuotaExceededError'?'浏览器存储空间不足，无法同时保留备份和新题库。未替换当前数据。':'无法写入浏览器存储，未替换当前数据。请先导出当前数据。'
+ }
+ db=data;stored=next;undo=null;page='bank';active='';reset();render(false);
+ notify('已恢复备份，可在「备份与恢复」下载导入前的数据');
+ return ''
 }
 /** 用法：用户选择备份后调用。参数为本机文件，返回读取完成的 Promise；需明确确认才替换当前库。 */
 async function restore(file){
  if(!file)return;
  try{
    const data=upgradeLibrary(validate(JSON.parse((await file.text()).replace(/^\uFEFF/,''))));
-   show('确认恢复备份？',`<p>备份包含 <b>${data.q.length} 题、${data.r.length} 条记录</b>，恢复后将替换当前的 ${db.q.length} 题和 ${db.r.length} 条记录。为保留当前版本，请先保存副本。</p><button type="button" class="secondary" data-do="json">先备份当前数据</button>`,'替换当前数据',()=>{db=data;undo=null;page='bank';active='';reset();persist('已恢复备份')},true)
- }catch(e){show('无法导入','<p>文件格式错误或数据不完整。请使用本题库导出的 JSON 备份。当前内容没有改动。</p>')}
+   const before=JSON.stringify(db),expected=stored;
+   show('确认恢复备份？',`<p>备份包含 <b>${data.q.length} 题、${data.r.length} 条记录</b>，确认后将替换当前的 ${db.q.length} 题和 ${db.r.length} 条记录，不会合并。系统将自动备份当前数据，覆盖上一次的导入前副本。</p><button type="button" class="secondary" data-do="json">先备份当前数据</button>`,'替换当前数据',()=>applyRestore(data,before,expected),true)
+ }catch(e){show('无法导入','<p>文件格式错误、版本不支持或数据不完整。请选择网页版或安卓 App 导出的 JSON 备份。当前内容没有改动。</p>')}
 }
 /** 用法：导出测试记录。参数为本次选定的记录与格式，返回错误提示或空值。Excel 保留数值耗时，CSV 兼容中文并防误读公式。 */
 function exportLog(list,format){
  if(!list.length)return '当前范围内没有记录。';
- const heads=['记录时间',...Object.values(envFields),'题号','地区','分类','标题','标签','测试次数','判定','严重风险','异常环节','实际回复与现象','识别文本','首响（秒）','停播（秒）','播放（秒）','备注与证据','操作准备','逐轮提问','通过条件','中文题名','中文准备','中文话术','中文判定','词汇提示'];
- const rows=list.map(r=>[r.time,...Object.keys(envFields).map(k=>String(r.env[k]??'')),code(r.q),r.q.region,category(r.q),r.q.title,r.q.tags.join(' / '),r.run,labels[r.score],r.risk?'是':'否',r.stage,r.actual,r.asr,...[r.first,r.stop,r.length].map(x=>x!==''&&Number.isFinite(+x)?+x:''),r.notes,r.q.setup,r.q.prompt,r.q.expected,...translations.map(k=>r.q.cn?.[k]||'')]);
+ const heads=['记录时间',...Object.values(envFields),'题号','地区','分类','标题','标签','测试次数','判定','严重风险','异常环节','实际回复与现象','识别文本','首响（秒）','停播（秒）','播放（秒）','备注与证据','操作准备','逐轮提问','通过条件','中文题名','中文准备','中文话术','中文判定','词汇提示',...playbackHeaders];
+ const rows=list.map(r=>[r.time,...Object.keys(envFields).map(k=>String(r.env[k]??'')),code(r.q),r.q.region,category(r.q),r.q.title,r.q.tags.join(' / '),r.run,labels[r.score],r.risk?'是':'否',r.stage,r.actual,r.asr,...[r.first,r.stop,r.length].map(x=>x!==''&&Number.isFinite(+x)?+x:''),r.notes,r.q.setup,r.q.prompt,r.q.expected,...translations.map(k=>r.q.cn?.[k]||''),...playbackValues(r.playback)]);
  const name='AI玩具测试记录_'+stamp().replace(/[-: ]/g,'');
  try{
+   if(rows.some(row=>row.length!==heads.length))throw new RangeError('Record column count does not match header.');
    if(format==='xlsx')download(name+'.xlsx',buildLogXlsx(heads,rows),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
    else{
-     const csv=[heads,...rows].map(row=>row.map(x=>{const s=String(x);return '"'+(/^[\s\uFEFF]*[=+\-@＝＋－＠]/.test(s)?"'":'')+s.replaceAll('"','""')+'"'}).join(',')).join('\r\n');
+     const csv=[heads,...rows].map(row=>row.map(x=>{const s=String(x);return '"'+(typeof x==='string'&&/^[\s\uFEFF]*[=+\-@＝＋－＠]/.test(s)?"'":'')+s.replaceAll('"','""')+'"'}).join(',')).join('\r\n');
      download(name+'.csv','\uFEFF'+csv,'text/csv;charset=utf-8')
    }
    notify('已生成 '+rows.length+' 条记录，请查看浏览器下载列表')
@@ -914,7 +1000,7 @@ function exportLog(list,format){
 /** 用法：在记录页选择导出的范围与文件类型。无参数，无返回值。 */
 function exportDialog(){
  if(!db.r.length){show('导出测试记录','<p>暂时没有实测记录。请先在题库中选择问题并保存一次测试结果。</p>');return}
- show('导出测试记录',`<div class="stack"><p>每次测试各占一行，保留当时的题目、通过条件、测试环境、判定、实际表现和耗时。包括已删除题目的历史记录。</p>
+ show('导出测试记录',`<div class="stack"><p>每次测试各占一行，保留当时的题目、通过条件、测试环境、判定、实际表现和耗时。安卓记录还会附上最后一次的播放设置与文本。包括已删除题目的历史记录。</p>
  <label>导出范围<select name="scope"><option value="filtered" ${records.length?'':'disabled'}>当前筛选（${records.length} 条）</option><option value="all" ${records.length?'':'selected'}>全部记录（${db.r.length} 条）</option></select></label>
  <label>文件类型<select name="format"><option value="xlsx">Excel 工作簿（.xlsx）</option><option value="csv">CSV 表格（UTF-8）</option></select></label><small>文件在本机生成，不上传数据。仅分享脱敏后的测试结果。</small></div>`,'下载记录',d=>exportLog(d.scope==='all'?[...db.r].reverse():records,d.format))
 }
@@ -997,6 +1083,7 @@ function clickAction(e){
    case 'copy':return copyPrompt();
    case 'backup':return backupDialog();
    case 'json':case 'portable':return backup(a==='portable');
+   case 'previous':return downloadPrevious();
    case 'restore':$('restoreFile').value='';return $('restoreFile').click();
    case 'print':return printBank();
    case 'export':return exportDialog();
