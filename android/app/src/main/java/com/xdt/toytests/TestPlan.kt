@@ -8,13 +8,24 @@ internal enum class AdvanceMode { MANUAL, QUESTION, LIST }
 
 /**
  * 用法：为本次题单创建计划，mode 为执行方式，quietMs 为回话结束后需保持的安静毫秒数，isQueue 标记多选清单。
- * 计划只随页面模型存活。待判定项只含已经播放的条件，不含音频，也没有默认成绩。
+ * suite 是可选方案快照，id 区分多次测试，timing 是本次计时设置。持久化时不保存播放请求和音频。
  */
 internal class TestPlan(
     mode: AdvanceMode = AdvanceMode.MANUAL,
     quietMs: Int = 2000,
     val isQueue: Boolean = false,
+    val suite: TestSuite? = null,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    timing: TimingPolicy = suite?.timing ?: TimingPolicy(),
 ) {
+    var timing by mutableStateOf(timing)
+    val drafts = mutableStateMapOf<String, StepDraft>()
+    var graded: Set<Int> = emptySet()
+    var environment: JSONObject = JSONObject()
+    var signature = ""
+    var started = false
+    var preferredMode = mode
+        private set
     var mode by mutableStateOf(mode)
         private set
     var quietMs by mutableIntStateOf(quietMs)
@@ -27,6 +38,8 @@ internal class TestPlan(
 
     /** 用法：从当前题开始自动测试。uid 是首题，next 是执行方式，delay 是静音时长。无返回值。 */
     fun start(uid: String, next: AdvanceMode = mode, delay: Int = quietMs) {
+        started = true
+        preferredMode = next
         mode = next
         quietMs = delay
         requested = uid.takeUnless { mode == AdvanceMode.MANUAL }
@@ -53,6 +66,7 @@ internal class TestPlan(
      */
     fun answered(uid: String, playback: String, next: String?): String? {
         requested = null
+        drafts[uid] = (drafts[uid] ?: StepDraft()).copy(answered = true, pending = mode == AdvanceMode.LIST)
         if (mode != AdvanceMode.LIST) return null
         pending[uid] = playback
         if (next == null) openReview() else requested = next
@@ -60,11 +74,14 @@ internal class TestPlan(
     }
 
     /**
-     * 用法：记录已写入存储后传入 record、题单 order 和是否要求跳转的 advance。
+     * 用法：传入已人工判定的 record、题单 order、是否跳转 advance 和独立执行位置 uid。在事务成功后应用。
      * 返回下一道应展示的 uid，空值表示留在原题。集中判定按清单原顺序跳过已保存项。
      */
-    fun graded(record: JSONObject, order: List<String>, advance: Boolean): String? {
-        val uid = record.getJSONObject("q").getString("uid")
+    fun graded(record: JSONObject, order: List<String>, advance: Boolean,
+               uid: String = record.getJSONObject("q").getString("uid")): String? {
+        val index = order.indexOf(uid)
+        graded = graded + index
+        drafts.remove(uid)
         pending.remove(uid)
         if (review) {
             val next = order.firstOrNull { it in pending }
@@ -74,11 +91,50 @@ internal class TestPlan(
             }
             return next
         }
-        val next = order.getOrNull(order.indexOf(uid) + 1)
+        val next = if (isQueue) nextAvailable(order, index) else order.getOrNull(index + 1)
         if (mode != AdvanceMode.MANUAL && isQueue) {
             if (next == null) openReview() else requested = next
             return next
         }
         return next.takeIf { advance }
+    }
+
+    /** 用法：传入完整顺序 order 和当前序号 index，返回下一项未判定且不在集中复核列表的任务。 */
+    fun nextAvailable(order: List<String>, index: Int): String? =
+        (index + 1 until order.size).firstOrNull { it !in graded && order[it] !in pending }?.let(order::get)
+
+    /** 用法：传入题单 order、目标位置 slot、固定的原题号 ids，返回不含活动播放请求的断点头。 */
+    fun checkpoint(order: List<String>, slot: String, ids: List<String>): Checkpoint =
+        Checkpoint(id, System.currentTimeMillis(), suite, ids, signature, order.indexOf(slot),
+            drafts[slot]?.turn ?: 0, isQueue, preferredMode, quietMs, timing, review, graded, environment)
+
+    /** 用法：人工判定写盘前调用，无参数。返回独立计划，防止保存失败时误清草稿或提前开麦。 */
+    fun forCommit(): TestPlan = TestPlan(mode, quietMs, isQueue, suite, id, timing).also {
+        it.drafts.putAll(drafts)
+        it.pending.putAll(pending)
+        it.review = review
+        it.graded = graded
+        it.environment = environment
+        it.signature = signature
+        it.started = started
+        it.preferredMode = preferredMode
+    }
+
+    companion object {
+        /** 用法：确认恢复后传入断点 head 和草稿 steps，返回静止计划。不会自行触发朗读或监听。 */
+        fun restore(head: Checkpoint, steps: Map<String, StepDraft>): TestPlan =
+            TestPlan(head.mode, head.quietMs, head.queue, head.suite, head.id, head.timing).also { plan ->
+                // 恢复自动配置供下次确认，但保存当前草稿不应顺带自动播放下一题。
+                plan.stop()
+                plan.environment = head.environment
+                plan.signature = head.signature
+                plan.started = true
+                plan.graded = head.graded
+                plan.drafts.putAll(steps)
+                for ((slot, draft) in steps) {
+                    if (draft.pending) draft.playback?.let { plan.pending[slot] = it }
+                }
+                if (head.review) plan.openReview()
+            }
     }
 }

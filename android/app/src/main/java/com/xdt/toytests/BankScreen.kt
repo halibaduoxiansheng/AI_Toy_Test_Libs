@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.BackHand
@@ -210,7 +211,9 @@ private fun buildBankEntries(
  * @param records 当前数据集中的全部测试记录，按保存顺序排列。
  * @param categories 分类编号与中文名称的对应关系。
  * @param onOpen 用户选题时依次传出筛选后的永久标识列表、当前选中的永久标识。
- * @param onQueue 多选后点开始时传出按勾选顺序排列的有效标识，供外层选择测试方式。
+ * @param onQueue 多选后点开始或方案选题完成时传出排好顺序的有效标识。
+ * @param initialQueue 从测试方案进入时传入的已选题目，打开时以副本编辑，不改原方案。
+ * @param onCancelPick 非空时仅展示多选界面，关闭或返回时通过此回调放弃本次选题。
  * @param onNew 用户点新增题目时由外层打开编辑页。
  * @return 无返回值，负责展示列表与响应筛选。
  */
@@ -221,18 +224,21 @@ fun BankScreen(
     categories: Map<String, String>,
     onOpen: (List<String>, String) -> Unit,
     onQueue: (List<String>) -> Unit,
+    initialQueue: List<String> = emptyList(),
+    onCancelPick: (() -> Unit)? = null,
     onNew: () -> Unit,
 ) {
-    var language by rememberSaveable { mutableStateOf("zh") }
+    val picking = onCancelPick != null
+    var language by rememberSaveable { mutableStateOf(if (picking) "" else "zh") }
     var query by rememberSaveable { mutableStateOf("") }
     var quick by rememberSaveable { mutableStateOf(false) }
     var category by rememberSaveable { mutableStateOf("") }
     var region by rememberSaveable { mutableStateOf("") }
     var result by rememberSaveable { mutableStateOf("") }
     // 只保留有序标识，避免把原题、历史记录或筛选结果一起写入界面恢复数据。
-    var selecting by rememberSaveable { mutableStateOf(false) }
-    var reviewing by rememberSaveable { mutableStateOf(false) }
-    var savedQueue by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var selecting by rememberSaveable { mutableStateOf(picking) }
+    var reviewing by rememberSaveable { mutableStateOf(picking && initialQueue.isNotEmpty()) }
+    var savedQueue by rememberSaveable { mutableStateOf<List<String>>(ArrayList(initialQueue.distinct())) }
     val bankState = rememberLazyListState()
     val reviewState = rememberLazyListState()
     val listState = if (reviewing) reviewState else bankState
@@ -268,7 +274,7 @@ fun BankScreen(
     val focus = LocalFocusManager.current
     BackHandler(enabled = selecting) {
         focus.clearFocus()
-        if (reviewing) reviewing = false else selecting = false
+        if (reviewing) reviewing = false else if (onCancelPick != null) onCancelPick() else selecting = false
     }
     val labels = mutableMapOf<String, String>()
     for ((key, label) in categories) labels[key] = translated(label)
@@ -287,10 +293,13 @@ fun BankScreen(
             if (selecting) {
                 IconButton(onClick = {
                     focus.clearFocus()
-                    reviewing = false
-                    selecting = false
+                    if (onCancelPick != null) onCancelPick() else {
+                        reviewing = false
+                        selecting = false
+                    }
                 }) {
-                    Icon(Icons.Rounded.Close, tr("退出多选并保留清单", "Close and keep selection"))
+                    Icon(Icons.Rounded.Close, if (picking) tr("取消选题", "Cancel selection")
+                        else tr("退出多选并保留清单", "Close and keep selection"))
                 }
             }
             BoxWithConstraints(Modifier.weight(1f)) {
@@ -332,9 +341,9 @@ fun BankScreen(
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                 ) {
-                    Icon(Icons.Rounded.PlayArrow, null, Modifier.size(19.dp))
+                    Icon(if (picking) Icons.Rounded.Check else Icons.Rounded.PlayArrow, null, Modifier.size(19.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(tr("开始测试", "Start"), fontWeight = FontWeight.SemiBold)
+                    Text(if (picking) tr("确认选题", "Done") else tr("开始测试", "Start"), fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 TextButton(
@@ -463,7 +472,15 @@ fun BankScreen(
                 }
             }
             items(if (reviewing) chosen else filtered, key = { "question/${it.uid}" }) { entry ->
-                BankCard(entry, if (selecting) positions[entry.uid] ?: 0 else null) {
+                val rank = if (selecting) positions[entry.uid] ?: 0 else null
+                BankCard(entry, rank, queue.size, onMove = if (!reviewing) null else { offset ->
+                    // 以页面当前有效标识为准，不要把原题库的排列位置当作清单位置。
+                    val from = queue.indexOf(entry.uid)
+                    val to = from + offset
+                    if (from >= 0 && to in queue.indices) {
+                        savedQueue = ArrayList(queue).apply { add(to, removeAt(from)) }
+                    }
+                }) {
                     focus.clearFocus()
                     if (selecting) {
                         savedQueue = ArrayList(queue).apply {
@@ -514,7 +531,7 @@ private fun QueueControls(
         if (reviewing) {
             Box(Modifier.weight(1.55f), contentAlignment = Alignment.Center) {
                 Text(
-                    tr("按勾选顺序", "Selection order"),
+                    tr("调整顺序", "Reorder"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium,
                 )
@@ -762,11 +779,13 @@ internal fun BankFilter(label: String, options: Map<String, String>, selected: S
  * 用法：按筛选结果或勾选顺序逐题调用，英文题展示可用的中文标题。
  * @param entry 已关联历史、地区与分类信息的题卡数据。
  * @param order 普通浏览时为空，多选未勾选为零，勾选后为从一开始的测试序号。
+ * @param queueSize 有效清单题数，用来判断末题是否允许下移。
+ * @param onMove 核对清单时传出移动方向，上移为负一、下移为正一，为空时隐藏排序操作。
  * @param onClick 点击整张卡片时打开该题，或在多选时切换勾选状态。
  * @return 无返回值，不修改题库。
  */
 @Composable
-private fun BankCard(entry: BankEntry, order: Int?, onClick: () -> Unit) {
+private fun BankCard(entry: BankEntry, order: Int?, queueSize: Int, onMove: ((Int) -> Unit)?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val dark = LocalNight.current
     val question = entry.question
@@ -865,6 +884,19 @@ private fun BankCard(entry: BankEntry, order: Int?, onClick: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
             )
+            if (order != null && onMove != null && queueSize > 1) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { onMove(-1) }, enabled = order > 1, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Rounded.ArrowUpward, null, Modifier.size(17.dp))
+                        Text(tr("上移", "Up"))
+                    }
+                    FilterSeparator()
+                    TextButton(onClick = { onMove(1) }, enabled = order < queueSize, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Rounded.ArrowDownward, null, Modifier.size(17.dp))
+                        Text(tr("下移", "Down"))
+                    }
+                }
+            }
         }
     }
 }

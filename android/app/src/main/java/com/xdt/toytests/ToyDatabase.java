@@ -40,6 +40,10 @@ public abstract class ToyDatabase extends RoomDatabase {
         @Query("SELECT * FROM parts WHERE slot = :slot ORDER BY position")
         List<Part> read(String slot);
 
+        /** 用法：传入本机用途前缀 prefix，返回相应数据槽名。仅枚举首块，不载入大段正文。 */
+        @Query("SELECT slot FROM parts WHERE position = 0 AND instr(slot, :prefix) = 1")
+        List<String> localSlots(String prefix);
+
         /** 用法：查询 slot 对应的库是否存在。返回是否至少有一块。 */
         @Query("SELECT EXISTS(SELECT 1 FROM parts WHERE slot = :slot)")
         boolean exists(String slot);

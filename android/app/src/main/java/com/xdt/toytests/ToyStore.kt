@@ -78,9 +78,11 @@ internal class ToyStore(
     /**
      * 用法：传入新库 bank。仅安装与升级指定 baseline，仅确认导入时传入 importing。
      * recordings 仅在本机编辑题目时传入私有录音索引，绝不写入导出的题库。
+     * progress 是人工判定后的断点变更，与正式记录在同一事务提交。
      * 无返回值。导入前备份、当前库和升级基线一起提交，任一步失败均不改变旧库。
      */
-    fun write(bank: QuestionBank, baseline: JSONObject? = null, importing: Boolean = false, recordings: JSONObject? = null) {
+    fun write(bank: QuestionBank, baseline: JSONObject? = null, importing: Boolean = false, recordings: JSONObject? = null,
+              progress: ProgressChange? = null) {
         val raw = catalog.validate(bank).root.toString()
         val original = if (importing) catalog.baseline() else baseline
         database.runInTransaction(Runnable {
@@ -92,7 +94,47 @@ internal class ToyStore(
             replace(ACTIVE, raw)
             if (recordings != null) replace(RECORDINGS, recordings.toString())
             if (original != null) replace(ORIGINAL, original.toString())
+            if (progress != null) changeProgress(progress)
         })
+    }
+
+    /** 用法：启动时调用，无参数。返回本机保存的方案，排除题库和录音索引。 */
+    fun suites(): List<TestSuite> = parts.localSlots("suite:").map { TestSuite.fromJson(JSONObject(read(it))) }
+
+    /** 用法：保存指定 id 的方案 suite，确认删除时传空。无返回值，不改动已运行的独立任务。 */
+    fun saveSuite(id: String, suite: TestSuite?) {
+        database.runInTransaction(Runnable {
+            if (suite == null) parts.clear("suite:$id") else replace("suite:$id", suite.toJson().toString())
+        })
+    }
+
+    /** 用法：启动时调用，无参数。仅加载各次任务的断点头，返回按最近修改排序的列表。 */
+    fun sessions(): List<Checkpoint> = parts.localSlots("run:").map { Checkpoint.fromJson(JSONObject(read(it))) }
+        .sortedByDescending { it.updated }
+
+    /** 用法：传入已确认恢复的任务 id，返回该次任务每个位置的草稿，其他任务不读入内存。 */
+    fun steps(id: String): Map<String, StepDraft> {
+        val prefix = "step:$id:"
+        return parts.localSlots(prefix).associate { it.removePrefix(prefix) to StepDraft.fromJson(JSONObject(read(it))) }
+    }
+
+    /** 用法：在事务中应用单个位置的变更 change。无返回值，结束或主动放弃任务才清理其余草稿。 */
+    private fun changeProgress(change: ProgressChange) {
+        val head = "run:${change.id}"
+        val prefix = "step:${change.id}:"
+        if (change.header == null) {
+            parts.clear(head)
+            parts.localSlots(prefix).forEach(parts::clear)
+        } else {
+            replace(head, change.header.toJson().toString())
+            val slot = prefix + change.slot
+            if (change.draft == null) parts.clear(slot) else replace(slot, change.draft.toJson().toString())
+        }
+    }
+
+    /** 用法：传入未正式判定时的进度 change。无返回值，草稿与位置一起更新，不重复写入题库。 */
+    fun saveProgress(change: ProgressChange) {
+        database.runInTransaction(Runnable { changeProgress(change) })
     }
 
     /** 用法：uri 为系统选择的文件。返回通过验证的候选库，取消预览无需还原数据库。 */

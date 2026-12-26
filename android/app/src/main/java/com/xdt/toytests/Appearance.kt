@@ -54,6 +54,12 @@ private val night = darkColorScheme(
 internal fun tr(zh: String, en: String): String = if (LocalEnglish.current) en else zh
 
 private val sharedLabels = mapOf(
+    "暂无需要复测的失败题目" to "No failed questions to retest",
+    "方案未能保存" to "Could not save suite", "方案未能删除" to "Could not delete suite",
+    "方案已保存" to "Suite saved", "进度未能删除" to "Could not delete progress",
+    "进度未保存，请检查存储空间" to "Progress was not saved. Check device storage.",
+    "题目或打断话术已变化，请检查题库后再继续" to "Questions or interruption prompts have changed. Check the library before resuming.",
+    "清单已全部判定，记录已保存" to "All items graded and saved",
     "未测" to "Untested", "通过" to "Pass", "部分通过" to "Partial", "失败" to "Fail",
     "阻塞" to "Blocked", "不适用" to "N/A", "严重风险" to "High risk", "中文" to "Chinese", "全部" to "All",
     "中国大陆" to "Mainland China", "美国" to "US", "英国" to "UK", "澳大利亚" to "Australia",

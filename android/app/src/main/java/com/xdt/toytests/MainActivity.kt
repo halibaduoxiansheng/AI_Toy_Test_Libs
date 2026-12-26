@@ -15,9 +15,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import org.json.JSONObject
 import androidx.core.view.WindowCompat
 import androidx.compose.material.icons.automirrored.filled.LibraryBooks
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
@@ -75,8 +78,8 @@ private fun ToyApplication(model: ToyModel, settings: @Composable () -> Unit) {
     val snack = remember { SnackbarHostState() }
     val bank = model.bank
     var page by rememberSaveable { mutableIntStateOf(0) }
-    val tabs = listOf(tr("题库", "Library"), tr("测试记录", "Records"), tr("文件同步", "Files"), tr("设置", "Settings"))
-    val icons = listOf(Icons.AutoMirrored.Filled.LibraryBooks, Icons.AutoMirrored.Filled.FactCheck, Icons.Filled.FolderOpen, Icons.Rounded.Tune)
+    val tabs = listOf(tr("首页", "Home"), tr("题库", "Library"), tr("方案", "Suites"), tr("记录", "Records"), tr("设置", "Settings"))
+    val icons = listOf(Icons.Rounded.Home, Icons.AutoMirrored.Filled.LibraryBooks, Icons.Rounded.Layers, Icons.AutoMirrored.Filled.FactCheck, Icons.Rounded.Tune)
     val inList = model.active == null && !model.editing
     BackHandler(enabled = inList && page != 0) { page = 0 }
     val message = model.notice?.let { translated(it) }
@@ -92,7 +95,7 @@ private fun ToyApplication(model: ToyModel, settings: @Composable () -> Unit) {
         contentColor = MaterialTheme.colorScheme.onSurface,
         snackbarHost = { SnackbarHost(snack, Modifier.padding(bottom = if (inList) 0.dp else 92.dp)) },
         bottomBar = {
-            if (bank != null && inList) {
+            if (bank != null && inList && page in tabs.indices) {
                 NavigationBar(
                     modifier = Modifier.navigationBarsPadding().padding(horizontal = 12.dp, vertical = 7.dp).glass(30),
                     containerColor = Color.Transparent,
@@ -114,7 +117,7 @@ private fun ToyApplication(model: ToyModel, settings: @Composable () -> Unit) {
             if (bank != null) {
                 // 导入替换整库后不再应用之前库里的题号、筛选和滚动位置。
                 key(model.generation) {
-                    Screens(model, bank, page, settings)
+                    Screens(model, bank, page, settings) { page = it }
                 }
             } else if (!model.busy) {
                 Button(onClick = model::load, modifier = Modifier.align(Alignment.Center)) { Text(tr("重试打开题库", "Retry opening library")) }
@@ -137,16 +140,35 @@ private fun ToyApplication(model: ToyModel, settings: @Composable () -> Unit) {
     }
 }
 
-/** 用法：传入 model、当前整库 bank 、底部页签号 page 与设置界面 settings。无返回值，返回列表时恢复上次筛选和位置。 */
+/** 用法：传入 model、当前整库 bank 、页签号 page、设置页 settings 与切换页签回调 navigate。无返回值，返回列表时恢复上次筛选和位置。 */
 @Composable
-private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @Composable () -> Unit) {
+private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @Composable () -> Unit, navigate: (Int) -> Unit) {
     val holder = rememberSaveableStateHolder()
-    val selected = model.active?.let { bank.byId[it] }
+    val slot = model.active
+    val selected = slot?.let { bank.byId[questionUid(it)] }
     var queue by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    var seed by rememberSaveable { mutableStateOf<String?>(null) }
+    var launching by rememberSaveable { mutableStateOf<String?>(null) }
+    val openSuite: (TestSuite) -> Unit = {
+        seed = it.toJson().toString()
+        navigate(7)
+    }
+    val launch: (TestSuite) -> Unit = { launching = it.toJson().toString() }
+    val choose: (List<String>) -> Unit = { queue = ArrayList(it) }
     queue?.let { ids ->
-        RunOptions(ids.size, { queue = null }) { mode, quietMs ->
+        RunOptions(ids.size, bank, { queue = null }, save = { mode, quietMs, timing ->
             queue = null
-            model.openQueue(ids, mode, quietMs)
+            openSuite(TestSuite(ids = ids, mode = mode, quietMs = quietMs, timing = timing))
+        }) { mode, quietMs, timing ->
+            queue = null
+            model.openQueue(ids, mode, quietMs, timing)
+        }
+    }
+    launching?.let { json ->
+        val suite = remember(json) { TestSuite.fromJson(JSONObject(json)) }
+        ConfirmSuite(bank, suite, { launching = null }) { environment ->
+            launching = null
+            model.openSuite(suite, environment)
         }
     }
     if (selected != null && model.plan.showReview) PendingReview(model, bank)
@@ -161,10 +183,13 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
             onDelete = { model.saveQuestion(null) },
         )
         selected != null -> TestScreen(
+            model = model,
+            bank = bank,
+            slot = slot,
             question = selected,
             category = model.categories.getValue(selected.getString("cat")),
-            latest = bank.records.lastOrNull { it.getJSONObject("q").getString("uid") == model.active },
-            environment = bank.environment,
+            latest = bank.records.lastOrNull { it.getJSONObject("q").getString("uid") == questionUid(slot) },
+            environment = model.plan.environment,
             position = model.order.indexOf(model.active) + 1,
             total = model.order.size,
             plan = model.plan,
@@ -176,9 +201,23 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
         )
         else -> holder.SaveableStateProvider(page) {
             when (page) {
-                0 -> BankScreen(bank.questions, bank.records, model.categories, model::open, { queue = ArrayList(it) }) { model.edit(true) }
-                1 -> RecordsScreen(bank.records, bank.byId.keys, { model.open(listOf(it), it) }, model.categories)
-                2 -> TransferScreen(model, bank)
+                0 -> HomeScreen(model, bank, navigate, choose, openSuite, launch)
+                1 -> BankScreen(bank.questions, bank.records, model.categories, model::open, choose) { model.edit(true) }
+                2, 7 -> {
+                    val initial = remember(page, seed) { if (page == 7) seed?.let { TestSuite.fromJson(JSONObject(it)) } else null }
+                    key(initial?.id) {
+                        SuiteScreen(bank, model.categories, model.suites, initial,
+                            { navigate(if (page == 7) 2 else 0) }, model::saveSuite, model::deleteSuite, launch)
+                    }
+                }
+                3 -> RecordsScreen(bank.records, bank.byId.keys, { model.open(listOf(it), it) }, model.categories)
+                5 -> Column {
+                    IconButton(onClick = { navigate(0) }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("返回首页", "Back to home"))
+                    }
+                    TransferScreen(model, bank)
+                }
+                6 -> FirmwareComparison(bank, { navigate(0) }, choose)
                 else -> settings()
             }
         }

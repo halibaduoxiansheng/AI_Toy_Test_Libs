@@ -31,7 +31,13 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
     var notice by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
 
-    // 仅在内存保留实测题单，防止把整份 JSON 存入系统页面状态。
+    private val writer = Dispatchers.IO.limitedParallelism(1)
+    var suites by mutableStateOf<List<TestSuite>>(emptyList())
+        private set
+    var sessions by mutableStateOf<List<Checkpoint>>(emptyList())
+        private set
+
+    // 只在本机保存方案和实测进度，防止把整份 JSON 存入系统页面状态。
     var order by mutableStateOf<List<String>>(emptyList())
         private set
     var plan by mutableStateOf(TestPlan())
@@ -57,7 +63,7 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         error = null
         viewModelScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { work() }
+                val result = withContext(writer) { work() }
                 done(result)
             } catch (e: CancellationException) {
                 throw e
@@ -74,50 +80,166 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
     /** 用法：启动或点击重试时调用。无参数，无返回值。异常时禁止使用空库覆盖原记录。 */
     fun load() {
         execute("本机题库未能打开，原数据已保留。请检查剩余空间或安装兼容版本。", {
-            Triple(store.open(), store.catalog.categories, store.hasBackup)
-        }) { (data, names, backup) ->
-            categories = names
-            hasBackup = backup
+            Triple(store.open(), store.suites(), store.sessions() to store.hasBackup)
+        }) { (data, plans, runs) ->
+            categories = store.catalog.categories
+            suites = plans
+            sessions = runs.first
+            hasBackup = runs.second
             bank = data
         }
     }
 
-    /** 用法：从筛选结果 ids 中打开 uid。无返回值，实测期间固定顺序。 */
+    /** 用法：传入新方案 suite，按唯一编号保存或更新。无返回值，失败时保留旧列表。 */
+    fun saveSuite(suite: TestSuite) {
+        execute("方案未能保存", { store.saveSuite(suite.id, suite) }) {
+            suites = listOf(suite) + suites.filterNot { it.id == suite.id }
+            notice = "方案已保存"
+        }
+    }
+
+    /** 用法：用户确认后传入方案 id。无返回值，保留该方案已启动的测试和正式记录。 */
+    fun deleteSuite(id: String) {
+        execute("方案未能删除", { store.saveSuite(id, null) }) {
+            suites = suites.filterNot { it.id == id }
+        }
+    }
+
+    /** 用法：传入已完成存储变更 change，更新首页列表。无返回值，不把单题草稿加载到首页。 */
+    private fun published(change: ProgressChange) {
+        sessions = listOfNotNull(change.header) + sessions.filterNot { it.id == change.id }
+    }
+
+    /** 用法：确认放弃后传入指定任务 id。无返回值，不清除任何已判定的记录。 */
+    fun discard(id: String) {
+        val change = ProgressChange(id, null)
+        execute("进度未能删除", { store.saveProgress(change) }) {
+            published(change)
+            if (id == plan.id) leave()
+        }
+    }
+
+    /** 用法：从筛选结果 ids 打开 uid。无返回值，普通浏览不生成断点，播放或填写后才开始保存。 */
     fun open(ids: List<String>, uid: String) {
-        plan = TestPlan()
+        plan = TestPlan().also { it.environment = bank?.environment ?: JSONObject() }
         order = ids
         active = uid
     }
 
-    /** 用法：由用户确认清单 ids、执行方式 mode 和等待毫秒数 quietMs 后调用。无返回值，忽略已失效题号。 */
-    fun openQueue(ids: List<String>, mode: AdvanceMode, quietMs: Int) {
+    /** 用法：传入已确认的清单 ids、推进 mode、静音 quietMs 和计时 timing。无返回值，按题号去重。 */
+    fun openQueue(ids: List<String>, mode: AdvanceMode, quietMs: Int, timing: TimingPolicy) {
         val valid = ids.distinct().filter { bank?.byId?.containsKey(it) == true }
         val first = valid.firstOrNull() ?: return
         open(valid, first)
-        plan = TestPlan(isQueue = true)
-        plan.start(first, mode, quietMs)
+        plan = TestPlan(isQueue = true).also { it.environment = bank!!.environment }
+        start(mode, quietMs, timing)
+    }
+
+    /** 用法：传入已通过检查的方案 suite 和首题环境 environment，生成独立的条件序列。无返回值。 */
+    fun openSuite(suite: TestSuite, environment: JSONObject) {
+        order = suite.slots()
+        active = order.first()
+        plan = TestPlan(isQueue = true, suite = suite).also { it.environment = environment }
+        start(suite.mode, suite.quietMs, suite.timing)
+    }
+
+    /** 用法：设置本次执行方式 mode、安静时长 quiet 和计时 timing。无返回值，由用户点击开始触发。 */
+    fun start(mode: AdvanceMode, quiet: Int, timing: TimingPolicy) {
+        val slot = active ?: return
+        plan.timing = timing
+        plan.signature = ""
+        plan.start(slot, mode, quiet)
+        val step = plan.drafts[slot] ?: StepDraft()
+        plan.drafts[slot] = step.copy(answered = false)
+        checkpoint()
+    }
+
+    /** 用法：表单、播放器或换轮时传入当前 slot 和草稿 draft。无返回值，忽略旧页面迟到的更新。 */
+    fun update(slot: String, draft: StepDraft) {
+        if (busy || slot != active || plan.drafts[slot] == draft) return
+        plan.drafts[slot] = draft
+        checkpoint()
+    }
+
+    /** 用法：传入当前槽 slot 和新快照 snapshot。无返回值，只修改最新的播放信息，保留同时填写的文本。 */
+    fun played(slot: String, snapshot: String) {
+        update(slot, (plan.drafts[slot] ?: StepDraft()).played(snapshot))
+    }
+
+    /** 用法：无参调用。写入当前槽及任务头，无返回值。主线程只采集不可变快照，串行写入防止旧草稿覆盖新记录。 */
+    fun checkpoint() {
+        val slot = active ?: return
+        val draft = plan.drafts[slot]
+        if (busy || (!plan.started && draft == null && plan.drafts.isEmpty())) return
+        val ids = plan.suite?.ids ?: order
+        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing)
+        val change = ProgressChange(plan.id, plan.checkpoint(order, slot, ids), slot, draft)
+        viewModelScope.launch {
+            try {
+                withContext(writer) { store.saveProgress(change) }
+                published(change)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = "进度未保存，请检查存储空间"
+            }
+        }
+    }
+
+    /** 用法：用户选择保留并返回时调用，无参数，无返回值。等待落盘成功才关闭页面。 */
+    fun saveAndLeave() {
+        val slot = active ?: return
+        val ids = plan.suite?.ids ?: order
+        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing)
+        val change = ProgressChange(plan.id, plan.checkpoint(order, slot, ids), slot, plan.drafts[slot])
+        execute("进度未保存，请检查存储空间", { store.saveProgress(change) }) {
+            published(change)
+            leave()
+        }
+    }
+
+    /** 用法：用户确认恢复 head 后调用，无返回值。打开原题和轮次，保留表单与复核列表，等待再次点击才开麦。 */
+    fun resume(head: Checkpoint) {
+        val current = bank ?: return
+        execute("题目或打断话术已变化，请检查题库后再继续", {
+            require(head.valid(current))
+            store.steps(head.id)
+        }) { steps ->
+            order = head.order()
+            plan = TestPlan.restore(head, steps)
+            active = order[head.position]
+        }
     }
 
     /** 用法：在末轮收到有效回话后传入实际播放快照 snapshot。无返回值，绝不在此处写入测试成绩。 */
     fun answered(snapshot: String) {
-        val uid = active ?: return
-        plan.answered(uid, snapshot, order.getOrNull(order.indexOf(uid) + 1))?.let { active = it }
+        val slot = active ?: return
+        val next = plan.answered(slot, snapshot, plan.nextAvailable(order, order.indexOf(slot)))
+        checkpoint()
+        if (next != null) {
+            active = next
+            checkpoint()
+        }
     }
 
-    /** 用法：在集中判定列表传入已播题号 uid，切回原题人工填写。无返回值。 */
+    /** 用法：在集中判定列表传入已播位置 uid，切回原题人工填写。无返回值。 */
     fun review(uid: String) {
         if (uid in plan.pending) {
             plan.showReview = false
             active = uid
+            checkpoint()
         }
     }
 
-    /** 用法：传入偏移量 delta，向前或向后移动一题。无返回值，越界时保持原题。 */
+    /** 用法：传入偏移量 delta，移动到相邻题。无返回值，越界时保持原题。 */
     fun move(delta: Int) {
-        order.getOrNull(order.indexOf(active) + delta)?.let { active = it }
+        order.getOrNull(order.indexOf(active) + delta)?.let {
+            active = it
+            if (plan.isQueue) checkpoint()
+        }
     }
 
-    /** 用法：返回原有列表时调用。无参数，无返回值。 */
+    /** 用法：返回原有列表时调用。无参数，无返回值，已保存断点只在明确放弃或全部判定时清理。 */
     fun leave() {
         editing = false
         order = emptyList()
@@ -130,15 +252,33 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         editing = value
     }
 
-    /** 用法：传入表单生成的 record 及是否前进 advance。无返回值，提交失败不前进。 */
+    /** 用法：传入人工填写的 record 以及是否前进 advance。无返回值，正式记录和断点进度一同提交。 */
     fun record(record: JSONObject, advance: Boolean) {
         val current = bank ?: return
+        val slot = active ?: return
+        val after = plan.forCommit()
+        val next = after.graded(record, order, advance || after.isQueue, slot)
+        after.environment = record.getJSONObject("env")
+        val remaining = if (after.isQueue) order.indices.firstOrNull { it !in after.graded }?.let(order::get)
+            else order.firstOrNull { it in after.drafts }
+        val destination = next ?: remaining ?: slot
+        val ids = after.suite?.ids ?: order
+        val header = if (remaining == null) null else after.checkpoint(order, destination, ids)
+        val change = ProgressChange(after.id, header, slot)
         execute("保存失败，未写入本次记录。请检查剩余空间后重试。", {
-            current.append(record).also { store.write(it) }
+            current.append(record).also { store.write(it, progress = change) }
         }) {
             bank = it
-            plan.graded(record, order, advance)?.let { next -> active = next }
-            notice = "已保存第 ${it.records.last().getInt("run")} 次测试"
+            published(change)
+            if (after.isQueue && remaining == null) {
+                leave()
+                notice = "清单已全部判定，记录已保存"
+            } else {
+                plan = after
+                if (remaining == null) after.started = false
+                active = if (after.isQueue) destination else next ?: slot
+                notice = "已保存第 ${it.records.last().getInt("run")} 次测试"
+            }
         }
     }
 

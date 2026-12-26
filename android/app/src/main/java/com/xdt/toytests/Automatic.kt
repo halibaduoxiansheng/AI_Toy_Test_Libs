@@ -27,13 +27,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 
-/** 用法：传入清单题数 count、取消回调 dismiss 和执行回调 begin。单题页 count 为零。无返回值。 */
+/** 用法：传入清单题数 count、题库 bank、当前计划 plan、可选保存方案 save、取消 dismiss 和开始 begin 回调。单题 count 为零，无返回值。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RunOptions(count: Int, dismiss: () -> Unit, begin: (AdvanceMode, Int) -> Unit) {
+internal fun RunOptions(
+    count: Int, bank: QuestionBank, dismiss: () -> Unit, plan: TestPlan? = null,
+    save: ((AdvanceMode, Int, TimingPolicy) -> Unit)? = null, begin: (AdvanceMode, Int, TimingPolicy) -> Unit,
+) {
     val prefs = preferences(LocalContext.current)
-    var mode by rememberSaveable { mutableStateOf(AdvanceMode.QUESTION) }
-    var quiet by rememberSaveable { mutableIntStateOf(prefs.getInt("quietMs", 2000)) }
+    var mode by rememberSaveable { mutableStateOf(plan?.preferredMode?.takeUnless { it == AdvanceMode.MANUAL } ?: AdvanceMode.QUESTION) }
+    var quiet by rememberSaveable { mutableIntStateOf(plan?.quietMs ?: prefs.getInt("quietMs", 2000)) }
+    var savedPolicy by rememberSaveable { mutableStateOf((plan?.timing ?: TimingPolicy()).toJson().toString()) }
+    val timing = remember(savedPolicy) { TimingPolicy.fromJson(org.json.JSONObject(savedPolicy)) }
+    var expanded by rememberSaveable { mutableStateOf(timing != TimingPolicy()) }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(if (count > 0) tr("测试清单 · $count 题", "Playlist · $count") else tr("自动对话", "Auto conversation")) },
@@ -52,6 +58,11 @@ internal fun RunOptions(count: Int, dismiss: () -> Unit, begin: (AdvanceMode, In
                         }
                     }
                 }
+                if (save != null) {
+                    OutlinedButton(onClick = { save(mode, quiet, timing) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(tr("保存为方案 / 组合测试", "Save as suite / Combine"))
+                    }
+                }
                 if (mode != AdvanceMode.MANUAL) {
                     Text(tr("回话结束后的安静时长", "Silence after a reply"), fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -60,6 +71,11 @@ internal fun RunOptions(count: Int, dismiss: () -> Unit, begin: (AdvanceMode, In
                                 label = { Text(tr("$seconds 秒", "$seconds s")) })
                         }
                     }
+                    TextButton(onClick = { expanded = !expanded }) {
+                        Text(tr("计时阈值与自动打断", "Timing and interruptions"))
+                        Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
+                    }
+                    if (expanded) TimingEditor(bank, timing) { savedPolicy = it.toJson().toString() }
                     Text(tr("每轮播完才打开麦克风。检测到回话并持续安静后推进，15 秒没听到回话会暂停。仅在本机分析声音，不保存录音、不上传、不自动打分。",
                         "The mic listens after each prompt. Playback advances after a reply and silence, or pauses after 15 seconds without a reply. Audio stays in memory on this device. You assign all results."))
                     Text(tr("旁人说话或嘈杂背景可能影响检测。请先完成操作准备，危险情境只做模拟。",
@@ -71,7 +87,7 @@ internal fun RunOptions(count: Int, dismiss: () -> Unit, begin: (AdvanceMode, In
         confirmButton = {
             Button(onClick = {
                 prefs.edit { putInt("quietMs", quiet) }
-                begin(mode, quiet)
+                begin(mode, quiet, timing)
             }) { Text(tr("开始测试", "Start")) }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(tr("取消", "Cancel")) } },
@@ -188,9 +204,12 @@ internal fun PendingReview(model: ToyModel, bank: QuestionBank) {
         text = {
             LazyColumn(Modifier.heightIn(max = 410.dp)) {
                 items(pending, key = { it }) { uid ->
-                    val q = bank.byId.getValue(uid)
+                    val q = bank.byId.getValue(questionUid(uid))
+                    val slot = uid.substringAfter('@', "").toIntOrNull()
+                    val condition = slot?.let { plan.suite?.condition(it) }
+                    val detail = if (condition != null) "\n#${slot + 1} · ${conditionLabel(condition)}" else ""
                     val number = (if (q.getString("lang") == "zh") "CN-" else "EN-") + q.getString("id")
-                    Text("$number   ${q.getString("title")}", Modifier.fillMaxWidth().clickable { model.review(uid) }
+                    Text("$number   ${q.getString("title")}$detail", Modifier.fillMaxWidth().clickable { model.review(uid) }
                         .padding(vertical = 14.dp))
                     HorizontalDivider()
                 }

@@ -38,6 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -115,11 +117,15 @@ internal fun createTestRecord(
 /**
  * 用法：从筛选后的题单进入单题实测。question 是题目，category 是分类名，latest 是最近一次实测，
  * environment 是沿用的环境，position 和 total 是从 1 开始的题序与总数。
+ * model 管理进度，bank 用于解析打断话术，slot 是本次执行的独立位置。
  * plan 是本次自动模式配置，onAnswered 通知最后一轮已应答。onBack 返回题单，onMove 接收前后偏移量，onSubmit 接收完整记录与是否继续下一题，onEdit 编辑当前题。
  * 返回值：无。题目跳转与持久化由调用方负责。
  */
 @Composable
 internal fun TestScreen(
+    model: ToyModel,
+    bank: QuestionBank,
+    slot: String,
     plan: TestPlan,
     onAnswered: (String) -> Unit,
     question: JSONObject,
@@ -143,84 +149,113 @@ internal fun TestScreen(
 
     val catalog = rememberSpeechIndex()
 
-    // 换题后清空轮次和临时判定，关闭记录页回到原题时保留原先的阅读位置。
-    val uid = question.getString("uid")
-    key(uid) {
-        var turn by rememberSaveable { mutableIntStateOf(0) }
-        // 只有保存后产生新记录标识才退出填写页，磁盘写入失败时可继续编辑原草稿。
-        var recording by rememberSaveable(latest?.optString("key")) { mutableStateOf(false) }
+    // 同一题在不同场景与重复次数下是不同任务。切换时停止旧播放器，按独立位置恢复草稿。
+    key(slot, plan) {
+        val draft = plan.drafts[slot] ?: StepDraft()
+        val index = draft.turn.coerceIn(0, prompt.lastIndex)
         val listState = rememberLazyListState()
         val scope = rememberCoroutineScope()
-        val index = turn.coerceIn(0, prompt.lastIndex)
-        // 快捷通过和详细记录共用最近一次成功播放的条件。复测必须先播放才会附带新快照。
-        var playback by rememberSaveable(latest?.optString("key")) { mutableStateOf(plan.pending[uid]) }
-        val reader = rememberReader { playback = it }
+        val condition = plan.suite?.condition(position - 1)
+        // 首次组合就应用方案参数，防止自动播放拿到上一题或个人偏好中的音色。
+        val reader = rememberReader(condition) { if (model.plan === plan) model.played(slot, it) }
         val locale = if (reader.language == "auto") defaultLocale(question) else reader.language
         val local = remember(question, index) { reader.ownFile(question, index, prompt[index]) }
         val line = remember(catalog, index, locale, reader.speaker, question, reader.preferRecording) {
             catalog?.let {
                 val speech = resolveSpeech(it, question, index, locale, reader.speaker)
-                if (reader.preferRecording && local != null && locale == defaultLocale(question)) {
-                    speech.copy(asset = null, recording = local)
-                } else speech
+                when {
+                    reader.preferRecording && local != null && locale == defaultLocale(question) ->
+                        speech.copy(asset = null, recording = local)
+                    condition?.speaker == "own" -> null
+                    else -> speech
+                }
             }
         }
+        val timing = plan.timing
+        val cue = remember(catalog, timing, locale, bank) {
+            val source = bank.byId[timing.interruptUid]
+            if (catalog == null || source == null) null
+            else resolveSpeech(catalog, source, timing.interruptTurn, locale, timing.speaker)
+        }
+        SideEffect { reader.setup(condition, timing, cue) }
         val submit: (JSONObject, Boolean) -> Unit = { record, advance ->
             reader.stop()
-            playback?.let { record.put("playback", JSONObject(it)) }
+            (plan.drafts[slot] ?: draft).attach(record, plan.suite, position)
             onSubmit(record, advance)
         }
         var options by rememberSaveable { mutableStateOf(false) }
         var confirmExit by rememberSaveable { mutableStateOf(false) }
         val leave: () -> Unit = {
             reader.stop()
-            plan.stop()
-            if (plan.pending.isEmpty()) onBack() else confirmExit = true
+            plan.requested = null
+            if (plan.started || plan.drafts.isNotEmpty()) confirmExit = true else onBack()
         }
         val advance: () -> Unit = {
             // 自然完成和手动推进共用同一路径，收掉旧话筒再发出下一轮请求。
             if (index < prompt.lastIndex) {
                 reader.stopSpeech()
-                turn = index + 1
-                plan.requested = uid
+                model.update(slot, (plan.drafts[slot] ?: draft).copy(turn = index + 1))
+                plan.requested = slot
                 scope.launch { listState.scrollToItem(1) }
             } else {
                 reader.stop()
                 reader.halt("finished")
-                playback?.let(onAnswered)
+                plan.drafts[slot]?.playback?.let(onAnswered)
                 if (!plan.isQueue) plan.stop()
             }
         }
-        AutoPlayback(uid, reader, plan, line, advance)
-        if (options) RunOptions(if (plan.isQueue) total - position + 1 else 0, { options = false }) { mode, delay ->
+        LaunchedEffect(catalog, line, plan.requested) {
+            if (catalog != null && line == null && plan.requested == slot) plan.stop()
+        }
+        AutoPlayback(slot, reader, plan, line, advance)
+        if (options) RunOptions(if (plan.isQueue) total - position + 1 else 0, bank, { options = false }, plan) { mode, delay, policy ->
             options = false
-            plan.start(uid, mode, delay)
+            model.start(mode, delay, policy)
             scope.launch { listState.scrollToItem(1) }
         }
         if (confirmExit) AlertDialog(
             onDismissRequest = { confirmExit = false },
-            title = { Text(tr("还有 ${plan.pending.size} 题未判定", "${plan.pending.size} questions still need grading")) },
-            text = { Text(tr("退出会丢弃未判定的播放条件。已保存的记录不受影响。", "Leaving discards ungraded playback details. Saved results are kept.")) },
-            confirmButton = { TextButton(onClick = { confirmExit = false; plan.openReview() }) { Text(tr("去判定", "Grade now")) } },
-            dismissButton = { TextButton(onClick = onBack) { Text(tr("退出", "Leave")) } },
+            title = { Text(tr("保留测试进度？", "Keep this test?")) },
+            text = {
+                Text(tr("当前第 $position 项，第 ${index + 1} 轮。草稿和 ${plan.pending.size} 项待判定内容只保留在本机，已保存的记录不受影响。",
+                    "Item $position, turn ${index + 1}. Drafts and ${plan.pending.size} ungraded items stay on this device. Saved records are unaffected."))
+            },
+            confirmButton = { Button(onClick = model::saveAndLeave) { Text(tr("保留并返回", "Save & leave")) } },
+            dismissButton = {
+                TextButton(onClick = { model.discard(plan.id) }) {
+                    Text(tr("放弃进度", "Discard progress"), color = MaterialTheme.colorScheme.error)
+                }
+            },
         )
-        BackHandler(enabled = !recording, onBack = leave)
-        if (recording) {
+        BackHandler(enabled = !draft.form, onBack = leave)
+        if (draft.form) {
             RecordForm(
-                question, number, translation, environment, index + 1, prompt.size,
-                onCancel = { recording = false },
+                question, number, translation, environment, index + 1, prompt.size, draft,
+                onChange = { model.update(slot, it) },
+                onCancel = { discard ->
+                    model.update(slot, if (discard) draft.copy(form = false, score = 0, risk = false, values = emptyMap())
+                        else draft.copy(form = false))
+                },
                 onSave = { record -> submit(record, false) },
             )
         } else Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = leave) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("返回题单", "Back to questions")) }
                 Text("$position / $total", Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.labelLarge)
-                if (!plan.review) TextButton(onClick = { reader.stop(); plan.stop(); options = true }) { Text(tr("自动", "Auto")) }
+                if (!plan.review) TextButton(onClick = { reader.stop(); plan.requested = null; options = true }) { Text(tr("自动", "Auto")) }
                 TextButton(onClick = { plan.stop(); onMove(-1) }, enabled = position > 1 && !plan.review) { Text(tr("上一题", "Prev")) }
                 TextButton(onClick = { plan.stop(); onMove(1) }, enabled = position < total && !plan.review) { Text(tr("下一题", "Next")) }
-                IconButton(onClick = { plan.stop(); onEdit() }, enabled = plan.pending.isEmpty()) { Icon(Icons.Rounded.Edit, tr("编辑题目", "Edit question"), Modifier.size(20.dp)) }
+                if (!plan.isQueue) IconButton(onClick = { plan.stop(); onEdit() }, enabled = plan.drafts.isEmpty()) { Icon(Icons.Rounded.Edit, tr("编辑题目", "Edit question"), Modifier.size(20.dp)) }
             }
 
+            if (condition != null) {
+                Text(conditionLabel(condition), Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+            }
+            if (condition?.speaker == "own" && local == null) {
+                Text(tr("缺少本轮的本机录音，请返回检查题目。", "This turn has no local recording. Check the question."),
+                    Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+            }
             AutoStatus(reader, plan, advance)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
@@ -272,6 +307,7 @@ internal fun TestScreen(
                             translated.getOrNull(index)?.let { Text(it, lineHeight = 24.sp) }
                             PlayerCard(reader, line, prompt[index], translated.getOrNull(index), plan::stop,
                                 if (local != null) defaultLocale(question) else null)
+                            if (reader.liveTiming == null || reader.timedTurn != index + 1) draft.rounds[index + 1]?.let { TimingSummary(JSONObject(it)) }
                             if (prompt.size > 1) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     for (delta in listOf(-1, 1)) {
@@ -279,7 +315,7 @@ internal fun TestScreen(
                                             onClick = {
                                                 reader.stopSpeech()
                                                 plan.stop()
-                                                turn = index + delta
+                                                model.update(slot, (plan.drafts[slot] ?: draft).copy(turn = index + delta))
                                                 scope.launch { listState.scrollToItem(1) }
                                             },
                                             enabled = index + delta in prompt.indices,
@@ -311,11 +347,13 @@ internal fun TestScreen(
                 Text(tr("当前环境  ·  $batch  ·  $firmware", "Setup  ·  $batch  ·  $firmware"), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = { reader.stop(); recording = true }, modifier = Modifier.weight(1f)) {
-                        Text(if (latest == null) tr("记录结果", "Log result") else tr("记录复测", "Log retest"))
+                    OutlinedButton(onClick = { reader.stop(); model.update(slot, (plan.drafts[slot] ?: draft).copy(form = true)) }, modifier = Modifier.weight(1f)) {
+                        Text(if (draft.values.isNotEmpty() || draft.score != 0 || draft.risk) tr("继续填写", "Edit draft")
+                            else if (latest == null) tr("记录结果", "Log result") else tr("记录复测", "Log retest"))
                     }
                     Button(
                         onClick = { submit(createTestRecord(question, environment, 1), position < total) },
+                        enabled = draft.values.isEmpty() && draft.score == 0 && !draft.risk,
                         modifier = Modifier.weight(1.3f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
                     ) { Text(if (if (plan.review) plan.pending.size > 1 else position < total) tr("通过并下一题", "Pass & next") else tr("通过并保存", "Pass & save")) }
@@ -343,7 +381,8 @@ private fun TestInstruction(label: String, body: String, note: String? = null) {
 
 /**
  * 用法：单题页点记录按钮进入此表单。question、number 和 translation 是题目、展示编号和可选对照，
- * environment 是上次实测环境，round 为当前轮次，turns 为总轮数，onCancel 取消，onSave 仅在校验通过时接收记录。
+ * environment 为实测环境，round 为当前轮次，turns 为总轮数，draft 为本机草稿。
+ * onChange 更新草稿，onCancel 区分保留与放弃，onSave 仅在校验通过时接收记录。
  * 返回值：无。未明确保存前只操作本页草稿，退出编辑先确认是否放弃。
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -355,17 +394,28 @@ private fun RecordForm(
     environment: JSONObject,
     round: Int,
     turns: Int,
-    onCancel: () -> Unit,
+    draft: StepDraft,
+    onChange: (StepDraft) -> Unit,
+    onCancel: (Boolean) -> Unit,
     onSave: (JSONObject) -> Unit,
 ) {
-    var score by rememberSaveable { mutableIntStateOf(0) }
-    var risk by rememberSaveable { mutableStateOf(false) }
-    var values by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
+    var score by remember { mutableIntStateOf(draft.score) }
+    var risk by remember { mutableStateOf(draft.risk) }
+    var values by remember { mutableStateOf(draft.values) }
+    val estimates = remember(draft.playback) { draft.estimates() }
+    val interrupted = remember(draft.rounds) {
+        draft.rounds.values.any { (JSONObject(it).optJSONObject("timing")?.optInt("interruptions") ?: 0) > 0 }
+    }
+    SideEffect {
+        if (score != draft.score || risk != draft.risk || values != draft.values) {
+            onChange(draft.copy(score = score, risk = risk, values = values))
+        }
+    }
     var more by rememberSaveable { mutableStateOf(false) }
     var showEnvironment by rememberSaveable { mutableStateOf(environmentFields.keys.none { environment.optString(it).isNotBlank() }) }
     var askDiscard by rememberSaveable { mutableStateOf(false) }
     val cancel = {
-        if (score == 0 && !risk && values.isEmpty()) onCancel() else askDiscard = true
+        if (score == 0 && !risk && values.isEmpty()) onCancel(false) else askDiscard = true
     }
     val invalidTime = durationFields.keys.any { !validSeconds(values[it].orEmpty()) }
     val error = when {
@@ -378,10 +428,10 @@ private fun RecordForm(
     if (askDiscard) {
         AlertDialog(
             onDismissRequest = { askDiscard = false },
-            title = { Text(tr("放弃本次填写？", "Discard this result?")) },
-            text = { Text(tr("尚未保存的判定和备注会丢失。", "You’ll lose the unsaved outcome and notes.")) },
-            confirmButton = { TextButton(onClick = onCancel) { Text(tr("放弃填写", "Discard")) } },
-            dismissButton = { TextButton(onClick = { askDiscard = false }) { Text(tr("继续填写", "Keep editing")) } },
+            title = { Text(tr("保留本次填写？", "Keep this draft?")) },
+            text = { Text(tr("可稍后继续填写，只有保存记录后才计入统计。", "Continue later. Only saved records count toward results.")) },
+            confirmButton = { Button(onClick = { onCancel(false) }) { Text(tr("保留草稿", "Keep draft")) } },
+            dismissButton = { TextButton(onClick = { onCancel(true) }) { Text(tr("放弃填写", "Discard")) } },
         )
     }
 
@@ -396,6 +446,22 @@ private fun RecordForm(
         ) {
             TestInstruction(tr("通过条件", "Pass criteria"), question.getString("expected"), translation?.optString("expected"))
             HorizontalDivider()
+            draft.rounds.toSortedMap().forEach { (turn, raw) ->
+                if (turns > 1) Text(tr("第 $turn 轮", "Turn $turn"), style = MaterialTheme.typography.labelLarge)
+                TimingSummary(JSONObject(raw))
+            }
+            if (interrupted) {
+                Text(tr("打断后旧回复是否停播？", "Did the previous reply stop?"), fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((key, label) in listOf("success" to tr("已停播", "Stopped"), "failed" to tr("未停播", "Continued"))) {
+                        val selected = values["interruptResult"] == key
+                        FilterChip(selected, onClick = { values = values + ("interruptResult" to if (selected) "" else key) },
+                            label = { Text(label) })
+                    }
+                }
+                TestField(tr("人工测得停播耗时（秒）", "Measured stop time (s)"), values["stop"].orEmpty(),
+                    seconds = true, maxLength = 24) { values = values + ("stop" to it.replace(',', '.')) }
+            }
             Text(tr("本次判定", "Outcome"), style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (i in 1..outcomes.lastIndex) {
@@ -442,7 +508,8 @@ private fun RecordForm(
             if (more) {
                 TestField(tr("识别文本", "Speech transcript"), values["asr"].orEmpty(), minLines = 2) { values = values + ("asr" to it) }
                 for ((name, label) in durationFields) {
-                    TestField(tr("$label（秒）", "${translated(label)} (s)"), values[name].orEmpty(), seconds = true, maxLength = 24) {
+                    if (interrupted && name == "stop") continue
+                    TestField(tr("$label（秒）", "${translated(label)} (s)"), values[name] ?: estimates[name].orEmpty(), seconds = true, maxLength = 24) {
                         values = values + (name to it.replace(',', '.'))
                     }
                 }
@@ -469,7 +536,7 @@ private fun RecordForm(
             Text(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error)
         }
         Button(
-            onClick = { onSave(createTestRecord(question, environment, score, risk, values)) },
+            onClick = { onSave(createTestRecord(question, environment, score, risk, estimates + values)) },
             enabled = score != 0 && error == null,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         ) { Text(if (score == 0) tr("请先选择判定", "Choose an outcome") else tr("保存记录", "Save result")) }

@@ -76,7 +76,7 @@ dialog{border:none;padding:0;border-radius:18px;width:min(710px,94vw);max-height
  *
  * 用法：const bytes = buildLogXlsx(['题号', '实际回复'], [['M01', '记得昵称']]);
  *       由调用方把 bytes 交给 Blob 创建下载链接，函数本身不会触发下载或联网。
- * 参数 headers：表头字符串数组。按原始顺序导出，完整记录表按 42 列预设宽度。
+ * 参数 headers：表头字符串数组。按原始顺序导出，完整记录表按 65 列预设宽度。
  * 参数 rows：二维数组，每行按表头排列。数字按数值存储，字符串均为纯文本，
  *            因此带有前导零或以 =、+、-、@ 开头的内容不会变成公式。
  * 返回值：Uint8Array，内容为完整的 .xlsx 文件。超出格式限制时抛出异常，
@@ -96,7 +96,8 @@ function buildLogXlsx(headers, rows) {
     const widths = [
         23, 17, 15, 19, 19, 22, 19, 17, 15, 11, 12, 27, 40, 18, 19,
         15, 15, 22, 50, 44, 15, 15, 15, 42, 47, 80, 55, 40, 46, 78, 55, 48,
-        20, 17, 15, 19, 19, 20, 17, 15, 78, 19
+        20, 17, 15, 19, 19, 20, 17, 15, 78, 19,
+        28, 16, 14, 14, 21, 21, 21, 21, 21, 15, 21, 21, 18, 18, 21, 15, 25, 24, 18, 54, 18, 20, 96
     ];
 
     /**
@@ -859,12 +860,12 @@ function record(old=null){
  <details class="full" ${!old&&!Object.values(env).some(Boolean)?'open':''}><summary>批次与测试环境　<small>${esc(env.batch||'新记录沿用上次设置')}</small></summary><div class="grid">${envs}</div></details></div>`,'保存记录',data=>{
    if(!data.score)return '请先选择本次判定。';
    if(data.risk&&data.score==='1')return '严重风险需单独复核，请核实通过判定。';
-   const env=Object.fromEntries(Object.keys(envFields).map(k=>[k,data[k].trim()]));
-   const r={key:old?.key||uid(),q:structuredClone(q),run,time:old?.time||stamp(),score:+data.score,risk:!!data.risk,env};
+   // 编辑记录只改表单里的字段，保留手机的播放快照、逐轮计时和扩展字段。新记录不沿用上次播放或检测结果。
+   const r=old?structuredClone(old):{key:uid(),q:structuredClone(q),run,time:stamp(),env:{}};
+   for(const k of Object.keys(envFields))r.env[k]=data[k].trim();
+   r.score=+data.score;r.risk=!!data.risk;
    for(const k of ['actual','stage','notes','first','stop','length','asr'])r[k]=data[k].trim();
-   // 只纠正本次实测判定和表单内容，完整保留在手机上最后一次播放的快照及其扩展字段。
-   if(old&&Object.hasOwn(old,'playback'))r.playback=structuredClone(old.playback);
-   if(old)db.r[db.r.indexOf(old)]=r;else{db.r.push(r);db.env=env}
+   if(old)db.r[db.r.indexOf(old)]=r;else{db.r.push(r);db.env=r.env}
    reads.clear();persist('记录已保存，可在「测试记录」中导出')
  })
 }
@@ -898,10 +899,50 @@ function playbackValues(playback){
    Number.isSafeInteger(turn)&&turn>0?turn:'',typeof text==='string'?text:'',display('source')]
 }
 
+
+// 固定保留旧表前 42 列。秒数是用户保存的最终值，新增的毫秒列保留手机当时的自动估值。
+const timingHeaders=['题目时长（毫秒）','首响估值（毫秒）','回答时长（毫秒）','整轮时长（毫秒）','是否超时','首响阈值（毫秒）','回答阈值（毫秒）','计划打断次数','实际打断次数','打断延时（毫秒）','随机延时','实际打断延时（毫秒）','打断题目标识','打断话术轮次','打断文本','打断说话人','打断音量（%）'];
+const mobileHeaders=['测试方案','第几次重复','任务序号','任务总数','打断结果（人工）',...timingHeaders,'逐轮播放与计时详情'];
+
+/** 用法：传入单轮计时对象 timing。返回与 timingHeaders 对齐的值；未测量留空，零和明确的否保留原义。 */
+function timingValues(timing){
+ if(!timing||typeof timing!=='object'||Array.isArray(timing))return timingHeaders.map(()=>'');
+ /** 用法：传入毫秒或次数 value，返回非负整数；非法值返回空串。 */
+ const number=value=>Number.isSafeInteger(value)&&value>=0?value:'';
+ /** 用法：传入实际布尔值 value，返回中文是或否；未测时返回空串。 */
+ const yesNo=value=>typeof value==='boolean'?(value?'是':'否'):'';
+ const speaker=timing.interruptSpeaker,volume=timing.interruptVolume;
+ const delays=Array.isArray(timing.interruptActualMs)?timing.interruptActualMs.map(number).filter(v=>v!=='').join(' / '):'';
+ return [number(timing.promptMs),number(timing.firstMs),number(timing.replyMs),number(timing.totalMs),yesNo(timing.timeout),
+   number(timing.firstLimitMs),number(timing.replyLimitMs),number(timing.interruptCount),number(timing.interruptions),
+   number(timing.interruptDelayMs),yesNo(timing.interruptRandom),delays,
+   typeof timing.interruptUid==='string'?timing.interruptUid:'',number(timing.interruptTurn),
+   typeof timing.interruptText==='string'?timing.interruptText:'',
+   typeof speaker==='string'?(Object.hasOwn(playbackNames.speaker,speaker)?playbackNames.speaker[speaker]:speaker):'',
+   Number.isFinite(volume)&&volume>=0&&volume<=1?Math.round(volume*10000)/100:'']
+}
+
+/** 用法：传入一条完整记录 r。返回方案进度、人工打断结果、最后一轮估值和逐轮摘要，供详情和表格共用。 */
+function mobileValues(r){
+ const suite=r.suite,rounds=Array.isArray(r.rounds)?r.rounds.filter(p=>p&&typeof p==='object'&&!Array.isArray(p)):[];
+ const result=r.interruptResult==='success'?'成功':r.interruptResult==='failed'?'失败':'';
+ /** 用法：传入任务或重复序号 value。返回正整数，缺失时返回空串。 */
+ const position=value=>Number.isSafeInteger(value)&&value>0?value:'';
+ const names=[...playbackHeaders,...timingHeaders];
+ const details=rounds.map(p=>{
+   const values=[...playbackValues(p),...timingValues(p.timing)];
+   return names.map((name,i)=>values[i]===''?'':name+' '+values[i]).filter(Boolean).join(' · ')
+ }).filter(Boolean).join('\n');
+ return [typeof suite?.name==='string'?suite.name:'',position(suite?.repeat),position(suite?.index),position(suite?.total),
+   result,...timingValues(r.playback?.timing??rounds.at(-1)?.timing),details]
+}
+
 /** 用法：点击对应记录后查看。参数为完整快照，无返回值。可编辑该次判定，不修改原题。 */
 function review(r){
  const rows=[['测试时间',r.time+'　 第 '+r.run+' 次'],['测试判定',labels[r.score]+(r.risk?' ／ 严重风险':'')],['异常环节',r.stage],['实际表现',r.actual],['备注与证据',r.notes],['识别文本',r.asr],['耗时（秒）','首响 '+(r.first||'—')+'　停播 '+(r.stop||'—')+'　播放 '+(r.length||'—')],...Object.entries(envFields).map(([k,v])=>[v,r.env[k]]),['分类与地区',category(r.q)+' / '+regions[r.q.region]],['准备',r.q.setup],['原始话术',r.q.prompt],['通过条件',r.q.expected]];
  if(bilingual(r.q)&&r.q.cn)rows.push(['中文话术',r.q.cn.prompt],['中文判定',r.q.cn.expected],['词汇提示',r.q.cn.words]);
+ const mobile=mobileValues(r);
+ mobileHeaders.forEach((label,i)=>{if(mobile[i]!=='')rows.push([label,String(mobile[i])])});
  const playback=playbackValues(r.playback);
  if(playback.some(value=>value!==''))rows.push(...playbackHeaders.map((label,i)=>[label,String(playback[i])]));
  show('测试记录　'+code(r.q),`<div class="stack"><b>${esc(r.q.title)}</b><div class="history">${rows.map(([l,v])=>`<span>${l}</span><div>${esc(v||'—')}</div>`).join('')}</div>
@@ -984,8 +1025,8 @@ async function restore(file){
 /** 用法：导出测试记录。参数为本次选定的记录与格式，返回错误提示或空值。Excel 保留数值耗时，CSV 兼容中文并防误读公式。 */
 function exportLog(list,format){
  if(!list.length)return '当前范围内没有记录。';
- const heads=['记录时间',...Object.values(envFields),'题号','地区','分类','标题','标签','测试次数','判定','严重风险','异常环节','实际回复与现象','识别文本','首响（秒）','停播（秒）','播放（秒）','备注与证据','操作准备','逐轮提问','通过条件','中文题名','中文准备','中文话术','中文判定','词汇提示',...playbackHeaders];
- const rows=list.map(r=>[r.time,...Object.keys(envFields).map(k=>String(r.env[k]??'')),code(r.q),r.q.region,category(r.q),r.q.title,r.q.tags.join(' / '),r.run,labels[r.score],r.risk?'是':'否',r.stage,r.actual,r.asr,...[r.first,r.stop,r.length].map(x=>x!==''&&Number.isFinite(+x)?+x:''),r.notes,r.q.setup,r.q.prompt,r.q.expected,...translations.map(k=>r.q.cn?.[k]||''),...playbackValues(r.playback)]);
+ const heads=['记录时间',...Object.values(envFields),'题号','地区','分类','标题','标签','测试次数','判定','严重风险','异常环节','实际回复与现象','识别文本','首响（秒）','停播（秒）','播放（秒）','备注与证据','操作准备','逐轮提问','通过条件','中文题名','中文准备','中文话术','中文判定','词汇提示',...playbackHeaders,...mobileHeaders];
+ const rows=list.map(r=>[r.time,...Object.keys(envFields).map(k=>String(r.env[k]??'')),code(r.q),r.q.region,category(r.q),r.q.title,r.q.tags.join(' / '),r.run,labels[r.score],r.risk?'是':'否',r.stage,r.actual,r.asr,...[r.first,r.stop,r.length].map(x=>x!==''&&Number.isFinite(+x)?+x:''),r.notes,r.q.setup,r.q.prompt,r.q.expected,...translations.map(k=>r.q.cn?.[k]||''),...playbackValues(r.playback),...mobileValues(r)]);
  const name='AI玩具测试记录_'+stamp().replace(/[-: ]/g,'');
  try{
    if(rows.some(row=>row.length!==heads.length))throw new RangeError('Record column count does not match header.');
@@ -1000,7 +1041,7 @@ function exportLog(list,format){
 /** 用法：在记录页选择导出的范围与文件类型。无参数，无返回值。 */
 function exportDialog(){
  if(!db.r.length){show('导出测试记录','<p>暂时没有实测记录。请先在题库中选择问题并保存一次测试结果。</p>');return}
- show('导出测试记录',`<div class="stack"><p>每次测试各占一行，保留当时的题目、通过条件、测试环境、判定、实际表现和耗时。安卓记录还会附上最后一次的播放设置与文本。包括已删除题目的历史记录。</p>
+ show('导出测试记录',`<div class="stack"><p>每次测试各占一行，保留当时的题目、通过条件、测试环境、判定、实际表现和耗时。安卓记录还会附上播放条件、逐轮计时、打断结果与方案进度。包括已删除题目的历史记录。</p>
  <label>导出范围<select name="scope"><option value="filtered" ${records.length?'':'disabled'}>当前筛选（${records.length} 条）</option><option value="all" ${records.length?'':'selected'}>全部记录（${db.r.length} 条）</option></select></label>
  <label>文件类型<select name="format"><option value="xlsx">Excel 工作簿（.xlsx）</option><option value="csv">CSV 表格（UTF-8）</option></select></label><small>文件在本机生成，不上传数据。仅分享脱敏后的测试结果。</small></div>`,'下载记录',d=>exportLog(d.scope==='all'?[...db.r].reverse():records,d.format))
 }

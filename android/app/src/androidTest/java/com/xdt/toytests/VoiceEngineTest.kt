@@ -58,6 +58,52 @@ class VoiceEngineTest {
     }
 
     /**
+     * 用法：由 AndroidJUnitRunner 执行，无参数、无返回值。用两段真实 APK 语音模拟一次完整的主问、插话和再插话。
+     * 此处主动发起打断，专门验证预解码、播放头、背景持续、焦点衔接与停止释放，不采集麦克风。
+     */
+    @Test
+    fun preparedInterruptionPlaysOnlyWhenRequestedAndSurvivesTheFirstReply() {
+        val turn = bundledTurns().minBy { it.getString("zh").length }
+        val line = SpeechLine(turn.getString("zh"), "zh-CN",
+            "voice/" + turn.getJSONObject("clips").getString("zh-CN-m") + ".mp3", 1)
+        val completions = AtomicLong()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            main {
+                engine = VoiceEngine(instrumentation.targetContext, { events.add(it) }, { errors.add(it) })
+                engine.onProgress = { value, total -> position.set(value); duration.set(total) }
+                engine.onCompleted = { completions.incrementAndGet() }
+                engine.levels(.03f, .01f, null)
+                engine.background("noise/city.mp3", null)
+                engine.prepareCue(line, "male", 1.3f) { errors.add(it) }
+            }
+            try {
+                play(turn, "zh-CN", "f", "female", 1.4f)
+                await("main prompt") { completions.get() == 1L }
+                await("cue ready") { engine.cueReady }
+                for (expected in 2L..3L) {
+                    main {
+                        assertTrue(engine.listeningFocus(true))
+                        assertTrue(engine.playCue())
+                        assertTrue(!engine.playCue())
+                    }
+                    await("interruption $expected") { completions.get() == expected }
+                    assertTrue(duration.get() > 0)
+                    assertEquals(duration.get(), position.get())
+                }
+                assertEquals(1, events.count { it == "bg_playing" })
+                assertEquals(3, events.count { it == "playing" })
+                main {
+                    engine.stopAll()
+                    assertTrue(!engine.cueReady)
+                    assertTrue(!engine.playCue())
+                }
+            } finally {
+                main { engine.close() }
+            }
+        }
+    }
+
+    /**
      * 用法：由 AndroidJUnitRunner 无参执行。返回值：无。打开应用使 Android 15 及以上系统允许请求音频焦点。
      * 验证三语音频、音高变速、暂停冻结人声、滑动不重播、自然播完、城市背景至少完整回卷一次及全部停止。
      */

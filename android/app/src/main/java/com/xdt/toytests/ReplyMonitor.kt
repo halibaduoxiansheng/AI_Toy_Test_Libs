@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
@@ -41,6 +42,9 @@ internal class ReplyMonitor(context: Context, private val onEvent: (String) -> U
     private val microphone = Mutex()
     private var task: Job? = null
     private var sequence = 0L
+
+    /** 主线程可选回调，参数为本轮检测时间窗，仅提供时间，绝不传出麦克风样本。无返回值。 */
+    var onWindow: ((ReplyWindow) -> Unit)? = null
 
     /**
      * 用法：主线程传入回话后连续安静的毫秒数 quietMs，省略时为 2 秒，无返回值。
@@ -85,6 +89,7 @@ internal class ReplyMonitor(context: Context, private val onEvent: (String) -> U
     @MainThread
     fun close() {
         stop()
+        onWindow = null
         scope.cancel()
     }
 
@@ -102,6 +107,7 @@ internal class ReplyMonitor(context: Context, private val onEvent: (String) -> U
             enableEffect(effects) { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(session) else null }
             var filled = 0
             var frames = 0
+            var origin = 0L
             var lastData = SystemClock.elapsedRealtime()
             val context = currentCoroutineContext()
             while (true) {
@@ -119,14 +125,21 @@ internal class ReplyMonitor(context: Context, private val onEvent: (String) -> U
                 filled = 0
                 val event = detector.accept(frame)
                 // 系统有时会给被静音的客户端持续送零。此时不能把一段全零输入当作玩具已经回答完毕。
-                if ((frames++ % 10 == 0 || event != null) && blocked(recorder)) return "unavailable"
-                when (event) {
-                    null -> Unit
-                    "waiting", "speaking", "silence" -> withContext(Dispatchers.Main.immediate) {
-                        if (id == sequence && isActive) onEvent(event)
+                if ((frames % 10 == 0 || event != null) && blocked(recorder)) return "unavailable"
+                if (frames++ == 0) origin = lastData - ReplyDetector.FRAME_MS
+                if (event == "waiting") origin = captureOrigin(recorder, origin)
+                val ended = event != null && event !in listOf("waiting", "speaking", "silence")
+                // 等待时每 100 毫秒刷新数字。说话时逐帧核对是否仍有声，不能在已安静的间隙发起打断。
+                if (event != null || frames % 5 == 0 || detector.state == "speaking") {
+                    val window = detector.window(origin)
+                    withContext(Dispatchers.Main.immediate) {
+                        if (id == sequence && isActive) {
+                            if (event != null && !ended) onEvent(event)
+                            if (id == sequence && isActive) onWindow?.invoke(window)
+                        }
                     }
-                    else -> return event
                 }
+                if (ended) return requireNotNull(event)
             }
         } finally {
             frame.fill(0)
@@ -134,6 +147,18 @@ internal class ReplyMonitor(context: Context, private val onEvent: (String) -> U
             effects.forEach { effect -> runCatching { effect.release() } }
             runCatching { recorder.release() }
         }
+    }
+
+    /**
+     * 用法：标定后传入正在工作的 recorder 与第一帧读到时反推的 fallback 毫秒数。
+     * 返回采集起点，优先用系统硬件时间戳校正排队误差，缺失、异常或时基不符时保留读帧估算。
+     */
+    private fun captureOrigin(recorder: AudioRecord, fallback: Long): Long {
+        val stamp = AudioTimestamp()
+        val status = runCatching { recorder.getTimestamp(stamp, AudioTimestamp.TIMEBASE_BOOTTIME) }.getOrNull()
+        if (status != AudioRecord.SUCCESS || stamp.framePosition <= 0L) return fallback
+        val start = stamp.nanoTime / 1_000_000L - stamp.framePosition * 1000L / ReplyDetector.RATE
+        return if (start in (fallback - 1_000)..(fallback + 40)) start else fallback
     }
 
     /** 用法：传入正在使用的 recorder。返回权限、系统麦克风静音或其他应用抢占是否阻止本轮采集。 */

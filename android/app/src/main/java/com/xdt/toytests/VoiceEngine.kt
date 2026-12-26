@@ -66,7 +66,11 @@ internal class VoiceEngine(
     private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
     private var focus: AudioFocusRequest? = null
+    private var listening = false
     private var voiceTask: Job? = null
+    private var cueTask: Job? = null
+    private var prepared: PcmClip? = null
+    private var cueLevel = 1f
     private var noiseTask: Job? = null
     private var stream: Job? = null
     private var sequence = 0L
@@ -75,6 +79,7 @@ internal class VoiceEngine(
     private var state = "idle"
     private var voiceLength = 0
     private var lastFrame = 0
+    private var waitingForResume = false
 
     /** 可选的人声进度通知，参数依次为已播毫秒与总毫秒，无返回值。仅在主线程回调。 */
     var onProgress: ((Long, Long) -> Unit)? = null
@@ -82,12 +87,20 @@ internal class VoiceEngine(
     // 只在当前人声实际播完后通知自动模式。主动停止、失焦、暂停及换题均不会推进。
     var onCompleted: (() -> Unit)? = null
 
+    /** 最近一次人声自然结束的开机毫秒数。由输出线程在检测到播放头到达句末时取值，避免界面排队干扰。 */
+    var completedAtMs = 0L
+        private set
+
+    /** 打断话术是否已在内存中就绪。预处理不占用播放焦点，不接触麦克风。 */
+    val cueReady get() = prepared != null
+
     /** 用法：自动化测试需要核对背景循环或滑杆响应时调用。无参数，返回混音器当前的只读快照。 */
     @androidx.annotation.VisibleForTesting
     internal fun mixPosition(): MixPosition = mixer.position()
 
     /** 用法：启动或停止时传入人声长度 length，以采样为单位。无返回值，重置进度和单调性检测。 */
     private fun resetProgress(length: Int) {
+        waitingForResume = false
         lastFrame = 0
         voiceLength = length
         onProgress?.invoke(0, length * 1000L / MIX_RATE)
@@ -110,6 +123,67 @@ internal class VoiceEngine(
     }
 
     /**
+     * 用法：题目与打断话术共用此方法，传入本机 recording、内置 asset 或 text、locale 和 speaker。
+     * profile 是语速、音调与响度参数。返回解码完成的人声采样，离线合成临时文件始终在返回前清理。
+     */
+    private suspend fun decodeVoice(
+        recording: File?, asset: String?, text: String, locale: String, speaker: String, profile: VoiceProfile,
+    ): PcmClip = withContext(Dispatchers.IO) {
+        when {
+            recording != null -> decodeFile(recording, profile).clip
+            asset != null -> decodeAsset(app, asset, null, profile).clip
+            else -> {
+                val temp = File.createTempFile("utterance-", ".wav", app.cacheDir)
+                try {
+                    synthesize(app, text, locale, speaker, temp)
+                    decodeFile(temp, profile).clip
+                } finally {
+                    temp.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * 用法：自动对话启用打断时，传入独立话术 line、音色 speaker、语速 speed 和失败回调 fail。
+     * 无返回值。首句播放期间异步准备一次，后续多次打断重复使用，不在玩具已开口后等待解码或合成。
+     */
+    fun prepareCue(line: SpeechLine, speaker: String, speed: Float, fail: (String) -> Unit) {
+        clearCue()
+        val profile = voiceProfile(speaker, speed)
+        cueTask = scope.launch {
+            try {
+                val clip = decodeVoice(line.recording, line.asset, line.text, line.locale, speaker, profile)
+                ensureActive()
+                cueLevel = profile.level
+                prepared = clip
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive) fail((e as? AudioProblem)?.code ?: "voice_decode")
+            }
+        }
+    }
+
+    /** 用法：仅在当前帧仍有回话时调用。无参数，返回是否成功发起预备话术播放，保留原有循环背景。 */
+    fun playCue(): Boolean {
+        val clip = prepared ?: return false
+        if (!scope.isActive || state != "idle") return false
+        mixer.start(clip, ++sequence, cueLevel)
+        resetProgress(clip.samples.size)
+        voiceState("playing")
+        ensureOutput()
+        return state == "playing"
+    }
+
+    /** 用法：离开当前轮、手动接管或关闭自动模式时调用。无参数，无返回值，释放打断话术的缓存。 */
+    fun clearCue() {
+        cueTask?.cancel()
+        cueTask = null
+        prepared = null
+    }
+
+    /**
      * 用法：点播放或重播时调用。recording 是可选的私有录音，asset 是打包路径，两者均空时使用系统离线语音。
      * text 是当前轮目标语种原话，locale 为语言地区标签，speaker 是说话人代码，speed 是播放倍速。
      * 无返回值。只替换人声，不打断已在循环的背景，异步完成时还会核对本次序号。
@@ -124,21 +198,7 @@ internal class VoiceEngine(
         val profile = voiceProfile(speaker, speed)
         voiceTask = scope.launch {
             try {
-                val clip = withContext(Dispatchers.IO) {
-                    if (recording != null) {
-                        decodeFile(recording, profile).clip
-                    } else if (asset != null) {
-                        decodeAsset(app, asset, null, profile).clip
-                    } else {
-                        val temp = File.createTempFile("utterance-", ".wav", app.cacheDir)
-                        try {
-                            synthesize(app, text, locale, speaker, temp)
-                            decodeFile(temp, profile).clip
-                        } finally {
-                            temp.delete()
-                        }
-                    }
-                }
+                val clip = decodeVoice(recording, asset, text, locale, speaker, profile)
                 // 同时选择背景与播放时，等待背景就绪，避免题干前几个字在无干扰条件下提前播出。
                 while (true) {
                     val pending = noiseTask ?: break
@@ -214,8 +274,20 @@ internal class VoiceEngine(
         if (state == "paused") {
             mixer.pause(false)
             voiceState("playing")
-            ensureOutput()
+            // 如果点暂停时最后一块已交给声卡，恢复后只补发完成事件，不能重放或永远停在 playing。
+            if (waitingForResume) completeVoice(sequence, SystemClock.elapsedRealtime()) else ensureOutput()
         }
+    }
+
+    /**
+     * 用法：自动回话开始前传 true，人工接管、等待结束或暂停时传 false。返回当前操作是否成功。
+     * 播完题目到回话结束之间保留同一音频焦点，避免其他播放器自动恢复后触发假回话。失焦必须停止监听。
+     */
+    fun listeningFocus(enabled: Boolean): Boolean {
+        if (!scope.isActive) return false
+        listening = enabled && takeFocus()
+        if (!listening && stream == null) releaseFocus()
+        return !enabled || listening
     }
 
     /** 用法：停止朗读或取消尚未完成的语音合成，保留背景。无参数，无返回值。 */
@@ -230,9 +302,11 @@ internal class VoiceEngine(
 
     /** 用法：失焦、离开实测页或切到后台时调用，停止两路并归还焦点。无参数，无返回值。 */
     fun stopAll() {
+        listening = false
         ++session
         stream?.cancel()
         stream = null
+        clearCue()
         stop()
         ++scene
         noiseTask?.cancel()
@@ -270,7 +344,8 @@ internal class VoiceEngine(
                     onError("focus_lost")
                 }
             }.build()
-        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        val result = runCatching { manager.requestAudioFocus(request) }.getOrNull()
+        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
         focus = request
         return true
     }
@@ -300,10 +375,33 @@ internal class VoiceEngine(
             } finally {
                 if (current == session) {
                     stream = null
-                    if (mixer.audible()) ensureOutput() else releaseFocus()
+                    if (mixer.audible()) ensureOutput() else if (!listening) releaseFocus()
                 }
             }
         }
+    }
+
+    /**
+     * 用法：主线程接收音频输出序号 id 及实际结束时刻 finished。无返回值。
+     * 暂停时暂存自然结束，停止、换题或失焦会清掉它。进度与状态回调有可能同步取消播放，每次都复核序号。
+     */
+    private fun completeVoice(id: Long, finished: Long) {
+        if (id != sequence) return
+        if (state == "paused") {
+            waitingForResume = true
+            return
+        }
+        if (state != "playing") return
+        waitingForResume = false
+        completedAtMs = finished
+        progress(voiceLength)
+        if (id != sequence) return
+        if (state == "paused") {
+            waitingForResume = true
+            return
+        }
+        voiceState("idle")
+        if (id == sequence) onCompleted?.invoke()
     }
 
     /** 用法：后台每次启动一条输出流，无参数，无返回值。按实际播放头判断人声结束，避免尾音被提前丢掉。 */
@@ -361,14 +459,11 @@ internal class VoiceEngine(
                     }
                 }
                 if (ended != 0L && (block.count == 0 || (track.playbackHeadPosition.toLong() and 0xffffffffL) >= endPosition)) {
+                    // 输出路由异常、排空超时不能冒充播完。进入错误处理后停止自动模式，不能误开麦克风。
+                    check((track.playbackHeadPosition.toLong() and 0xffffffffL) >= endPosition)
                     val completed = ended
-                    scope.launch {
-                        if (completed == sequence) {
-                            progress(voiceLength)
-                            voiceState("idle")
-                            if (completed == sequence) onCompleted?.invoke()
-                        }
-                    }
+                    val finished = SystemClock.elapsedRealtime()
+                    scope.launch { completeVoice(completed, finished) }
                     ended = 0L
                 }
                 if (block.count == 0) break

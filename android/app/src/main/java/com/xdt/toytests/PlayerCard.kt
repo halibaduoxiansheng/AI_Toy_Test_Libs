@@ -20,6 +20,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /** 用法：传入语种代码 code。返回本机显示语言下的名称，同时供记录详情使用。 */
@@ -76,6 +78,10 @@ internal fun sceneLabel(code: String): String = when (code) {
 /** 用法：传入引擎提示代码 code，返回面向测试人员的处理建议。 */
 @Composable
 private fun audioHint(code: String): String = when (code) {
+    "recording_missing" -> tr("本轮没有可用的本人录音，请先在编辑页补充。", "Add your recording for this turn before playing.")
+    "condition_mismatch" -> tr("当前话术与方案不匹配，请检查语种和音色。", "Check the language and voice in your test plan.")
+    "cue_missing" -> tr("所选打断话术在当前语种或音色下不可用，请重新选择。",
+        "Choose an interruption prompt available in this language and voice.")
     "tts_missing", "tts_language" -> tr("请在系统文字转语音设置中安装该语言的离线语音包。",
         "Install this language’s offline voice in Android text-to-speech settings.")
     "tts_failed" -> tr("本机语音合成失败，请检查系统语音包和话术长度。", "Check the offline voice and prompt length.")
@@ -85,6 +91,120 @@ private fun audioHint(code: String): String = when (code) {
     "audio_focus", "focus_lost" -> tr("其他应用正在使用音频，请稍后重试。", "Audio is in use. Try again later.")
     "audio_output" -> tr("无法打开音频输出，请检查播放设备。", "Check the audio output device.")
     else -> tr("语音无法播放，请重试或切换音色。", "Try playing again or choose another voice.")
+}
+
+/** 用法：传入非负毫秒数 ms，返回保留两位小数的秒数。缺失的测量显示短横线，不显示为零。 */
+private fun timingSeconds(ms: Long?): String =
+    if (ms == null || ms < 0) "—" else String.format(Locale.ROOT, "%.2f", ms / 1000.0)
+
+/**
+ * 用法：传入标题 title、实测毫秒数 ms 和上限 limit。无返回值。
+ * 除颜色之外加上超限符号，黑夜模式或色觉差异下也能分辨提示。阈值不参与成绩计算。
+ */
+@Composable
+private fun RowScope.TimingValue(title: String, ms: Long?, limit: Int = 0) {
+    val alert = overTimingLimit(ms, limit)
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(title, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+            textAlign = TextAlign.Center)
+        Text(timingSeconds(ms) + if (alert) " ↑" else "", fontWeight = FontWeight.Bold,
+            color = if (alert) colors.error else colors.onSurface, style = MaterialTheme.typography.titleSmall)
+    }
+}
+
+/** 用法：记录详情或测试表单传入播放快照 playback。无返回值，旧版记录缺少计时时不显示空区块。 */
+@Composable
+internal fun TimingSummary(playback: JSONObject) {
+    val timing = playback.optJSONObject("timing") ?: return
+    TimingPanel(timing, false, false)
+}
+
+/**
+ * 用法：传入本轮计时 timing、是否处于实时界面 live 和是否正在播报打断话术 interrupting。
+ * 无返回值。实时页侧重进度，历史页额外列出打断设置和话术，便于按相同条件复测。
+ */
+@Composable
+private fun TimingPanel(timing: JSONObject, live: Boolean, interrupting: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val firstLimit = timing.optInt("firstLimitMs")
+    val replyLimit = timing.optInt("replyLimitMs")
+    Surface(shape = RoundedCornerShape(16.dp), color = colors.surfaceVariant.copy(.45f)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("本轮估时 · 秒", "Turn estimates · seconds"), modifier = Modifier.weight(1f),
+                    color = colors.primary, style = MaterialTheme.typography.labelMedium)
+                if (timing.optBoolean("timeout")) {
+                    Text(tr("等待超时", "Timed out"), color = colors.error, style = MaterialTheme.typography.labelMedium)
+                } else if (interrupting) {
+                    Text(tr("打断播放中", "Interrupting"), color = colors.tertiary,
+                        style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            Row(Modifier.fillMaxWidth()) {
+                TimingValue(tr("朗读", "Prompt"), timing.optLong("promptMs", -1L))
+                TimingValue(tr("首响", "Latency"), timing.optLong("firstMs", -1L), firstLimit)
+                TimingValue(tr("回话", "Reply"), timing.optLong("replyMs", -1L), replyLimit)
+                TimingValue(tr("总计", "Total"), timing.optLong("totalMs", -1L))
+            }
+            if (firstLimit > 0 || replyLimit > 0) {
+                val first = if (firstLimit > 0) tr("首响上限", "Latency limit") + " " +
+                    timingSeconds(firstLimit.toLong()) + " s" else null
+                val reply = if (replyLimit > 0) tr("回话上限", "Reply limit") + " " +
+                    timingSeconds(replyLimit.toLong()) + " s" else null
+                Text(listOfNotNull(first, reply).joinToString("  ·  "), color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            val count = timing.optInt("interruptCount")
+            if (count > 0) {
+                val attempts = timing.optInt("interruptions")
+                val delay = timing.optInt("interruptDelayMs")
+                val whenDue = if (timing.optBoolean("interruptRandom")) tr("随机 200–$delay ms", "Random 200–$delay ms")
+                    else "$delay ms"
+                val speaker = speakerLabel(timing.optString("interruptSpeaker"))
+                val volume = timing.optDouble("interruptVolume", 0.0).takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+                val info = tr("打断 $attempts/$count", "Interruptions $attempts/$count")
+                Text("$info  ·  $whenDue  ·  $speaker  ·  ${(volume * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium, color = colors.tertiary)
+                if (!live || interrupting) {
+                    Text(timing.optString("interruptText"), style = MaterialTheme.typography.bodyMedium)
+                }
+                if (!live && attempts > 0) {
+                    Text(tr("原回答被打断，未估算完整回话和停说时间。",
+                        "The original reply was interrupted. Its duration and stop latency were not estimated."),
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+/** 用法：播放卡片传入 reader 与当前轮次 turn。无返回值，仅在当前轮已开始播放后展示，切轮不沿用旧数字。 */
+@Composable
+private fun LiveTiming(reader: Reader, turn: Int) {
+    if (reader.timedTurn != turn) return
+    reader.liveTiming?.let { TimingPanel(it, true, reader.interrupting) }
+}
+
+/** 用法：传入播放器 reader 和当前语种 locale。无返回值，展示方案锁定的实验条件，不影响普通模式实时调节。 */
+@Composable
+private fun FixedConditions(reader: Reader, locale: String) {
+    val spoken = "${localeLabel(locale)} · ${speakerLabel(reader.speaker)} · ${reader.speed}×"
+    val speech = tr("主音", "Speech") + " ${(reader.speech * 100).roundToInt()}%"
+    val bed = if (reader.scene == "quiet") sceneLabel(reader.scene) else {
+        val level = reader.snr?.let { "$it dB" } ?: "${(reader.noise * 100).roundToInt()}%"
+        "${sceneLabel(reader.scene)} $level"
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.Rounded.Lock, tr("方案已锁定播放条件", "Playback settings fixed by the test plan"),
+            Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(spoken, style = MaterialTheme.typography.labelLarge)
+            Text("$speech · $bed", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
 /** 用法：传入图标 icon、当前值 text、按钮修饰 modifier 和打开选项的 onClick。无返回值。 */
@@ -133,14 +253,15 @@ internal fun PlayerCard(reader: Reader, line: SpeechLine?, original: String, tra
     }
     val speaking = reader.state == "playing"
     val paused = reader.state == "paused"
-    val loading = reader.state == "loading" || line == null
+    val missingRecording = reader.controlled && reader.speaker == "own" && originalLocale == null
+    val loading = reader.state == "loading" || (line == null && !missingRecording)
     val bg = reader.scene != "quiet"
     val hasText = !line?.text.isNullOrBlank()
     val playingBackground = reader.background != "bg_idle"
     val ratio = reader.snr
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (originalLocale != null) {
+        if (!reader.controlled && originalLocale != null) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = line?.recording != null, onClick = {
                     onStop()
@@ -155,7 +276,9 @@ internal fun PlayerCard(reader: Reader, line: SpeechLine?, original: String, tra
                 }, label = { Text(tr("合成语音", "Synthesized")) })
             }
         }
-        if (line != null && !hasText) {
+        if (missingRecording) {
+            Text(audioHint("recording_missing"), color = colors.error, style = MaterialTheme.typography.bodySmall)
+        } else if (line != null && !hasText) {
             Text(tr("该语种还没有逐轮话术，请点右上角编辑补充。", "Edit this question to add prompts for this language."),
                 color = colors.error, style = MaterialTheme.typography.bodySmall)
         } else if (line != null && line.text != original && line.text != translation) {
@@ -179,29 +302,62 @@ internal fun PlayerCard(reader: Reader, line: SpeechLine?, original: String, tra
             FilledTonalIconButton(onClick = { line?.let(reader::play) }, enabled = hasText && !loading) {
                 Icon(Icons.Rounded.Replay, tr("从头重播", "Replay"))
             }
-            FilledTonalIconButton(onClick = { reader.stop(); onStop() }, enabled = reader.state != "idle" || playingBackground) {
+            FilledTonalIconButton(onClick = { reader.stop(); onStop() },
+                enabled = reader.state != "idle" || playingBackground || reader.phase !in listOf("off", "finished")) {
                 Icon(Icons.Rounded.Stop, tr("停止全部声音", "Stop all audio"))
             }
-            TextButton(onClick = { sheet = "speed" }, contentPadding = PaddingValues(4.dp)) { Text("${reader.speed}×") }
+            if (!reader.controlled) {
+                TextButton(onClick = { sheet = "speed" }, contentPadding = PaddingValues(4.dp)) { Text("${reader.speed}×") }
+            }
         }
         LinearProgressIndicator(progress = { reader.progress.coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(4.dp), trackColor = colors.primary.copy(.12f))
+        if (line != null) LiveTiming(reader, line.turn)
+        if (reader.controlled) {
+            FixedConditions(reader, line?.locale ?: reader.language)
+        } else {
+            AdjustableConditions(reader, line, bg, playingBackground, ratio) { sheet = it }
+        }
+        if (reader.error.isNotEmpty()) Text(audioHint(reader.error), color = colors.error, style = MaterialTheme.typography.bodySmall)
+        if (line != null && hasText && line.asset == null && line.recording == null && reader.speaker != "own") {
+            Text(tr("使用本机离线语音", "Using device TTS"), style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant)
+        }
+    }
+
+    if (sheet.isNotEmpty() && !reader.controlled) {
+        PlayerOptions(sheet, reader, { sheet = "" }, onStop) {
+            choose.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave"))
+        }
+    }
+}
+
+/**
+ * 用法：普通模式传入控制器 reader、当前话术 line、背景开关 bg、播放状态 playingBackground 和目标信噪比 ratio。
+ * open 用于打开指定配置面板。无返回值，保留背景和主音滑杆的实时更新。
+ */
+@Composable
+private fun AdjustableConditions(
+    reader: Reader, line: SpeechLine?, bg: Boolean, playingBackground: Boolean, ratio: Int?, open: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Selector(Icons.Rounded.Language, localeLabel(line?.locale ?: reader.language), Modifier.weight(1.08f)) { sheet = "locale" }
+            Selector(Icons.Rounded.Language, localeLabel(line?.locale ?: reader.language), Modifier.weight(1.08f)) { open("locale") }
             Selector(Icons.Rounded.RecordVoiceOver, if (line?.recording == null) speakerLabel(reader.speaker) else tr("切换音色", "Voice style"),
-                Modifier.weight(1f)) { sheet = "speaker" }
+                Modifier.weight(1f)) { open("speaker") }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val scene = sceneLabel(reader.scene)
             Selector(Icons.Rounded.GraphicEq, if (bg) scene else tr("背景音 · 安静", "Background · Quiet"),
-                Modifier.weight(1f)) { sheet = "scene" }
+                Modifier.weight(1f)) { open("scene") }
             if (bg) {
                 IconButton(onClick = { if (playingBackground) reader.selectScene("quiet") else reader.startNoise() }) {
                     if (reader.background == "bg_loading") CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     else if (playingBackground) Icon(Icons.Rounded.Close, tr("关闭背景音", "Turn off background"))
                     else Icon(Icons.AutoMirrored.Rounded.VolumeUp, tr("试听背景音", "Preview background"))
                 }
-                TextButton(onClick = { sheet = "snr" }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                TextButton(onClick = { open("snr") }, contentPadding = PaddingValues(horizontal = 4.dp)) {
                     Text(if (ratio == null) tr("手动 ▾", "Manual ▾") else "$ratio dB ▾")
                 }
             }
@@ -215,15 +371,6 @@ internal fun PlayerCard(reader: Reader, line: SpeechLine?, original: String, tra
             }
         } else {
             LiveVolume(tr("主音", "Speech"), reader.speech, false, { reader.mix(voice = it) }, reader::persist)
-        }
-        if (reader.error.isNotEmpty()) Text(audioHint(reader.error), color = colors.error, style = MaterialTheme.typography.bodySmall)
-        if (line != null && hasText && line.asset == null && line.recording == null) Text(tr("使用本机离线语音", "Using device TTS"),
-            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-    }
-
-    if (sheet.isNotEmpty()) {
-        PlayerOptions(sheet, reader, { sheet = "" }, onStop) {
-            choose.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave"))
         }
     }
 }

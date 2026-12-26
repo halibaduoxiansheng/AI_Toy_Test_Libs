@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,7 +57,7 @@ private val environmentNames = mapOf(
 )
 
 /** 用法：传入历史题目快照，返回与网页一致的完整题号，避免同编号的中英文题混淆。 */
-private fun recordCode(question: JSONObject): String =
+internal fun recordCode(question: JSONObject): String =
     (if (question.optString("lang") == "zh") "CN-" else "EN-") + question.optString("id")
 
 /** 用法：传入记录快照 record，按当前界面语言返回题号及本次测试的序号，不修改快照本身。 */
@@ -91,6 +93,13 @@ private fun recordText(record: JSONObject, categories: Map<String, String>, labe
         }
         for (key in listOf("time", "actual", "asr", "notes", "stage")) add(record.optString(key))
         for (key in environmentNames.keys) add(env.optString(key))
+        add(record.optJSONObject("suite")?.optString("name").orEmpty())
+        val rounds = record.optJSONArray("rounds")
+        for (index in 0 until (rounds?.length() ?: 0)) {
+            val played = rounds?.optJSONObject(index) ?: continue
+            add(played.optString("text"))
+            add(played.optJSONObject("timing")?.optString("interruptText").orEmpty())
+        }
         val outcome = resultNames[record.optInt("score").toString()].orEmpty()
         add(outcome)
         add(labels[outcome].orEmpty())
@@ -101,6 +110,7 @@ private fun recordText(record: JSONObject, categories: Map<String, String>, labe
         }
         record.optJSONObject("playback")?.let { playback ->
             add(playback.optString("text"))
+            add(playback.optJSONObject("timing")?.optString("interruptText").orEmpty())
             for (field in listOf("locale", "speaker", "scene", "source")) {
                 val value = playback.optString(field)
                 add(value)
@@ -148,11 +158,13 @@ fun RecordsScreen(
     for (name in categories.values + stageKeys) labels[name] = translated(name)
     for (code in listOf("zh-CN", "zh-HK", "en-US", "en-GB", "en-AU")) labels[code] = localeLabel(code)
     for (code in listOf("female", "male", "boy", "girl", "senior", "soft", "fast", "own")) labels[code] = speakerLabel(code)
-    for (code in listOf("quiet", "city", "mall", "cafe", "metro", "school", "home", "rain", "crowd", "custom")) {
+    for (code in listOf("quiet", "city", "mall", "cafe", "metro", "school", "home", "rain", "crowd", "park",
+        "shore", "office", "construction", "car", "market", "kitchen", "station", "fan", "custom")) {
         labels[code] = sceneLabel(code)
     }
     labels["严重风险"] = tr("严重风险", "High risk")
     labels["asset"] = tr("内置语音", "Built-in audio")
+    labels["recording"] = tr("我的录音", "My recording")
     labels["tts"] = tr("本机语音合成", "Device TTS")
     val index = remember(records, categories, labels) {
         records.asReversed().map { it to recordText(it, categories, labels) }
@@ -308,7 +320,8 @@ private fun RecordSummary(records: List<JSONObject>) {
 private fun RecordCard(record: JSONObject, onOpen: () -> Unit) {
     val question = record.getJSONObject("q")
     val env = record.getJSONObject("env")
-    val description = listOf(record.optString("time"), env.optString("batch"), env.optString("firmware"))
+    val description = listOf(record.optString("time"), env.optString("batch"), env.optString("firmware"),
+        record.optJSONObject("suite")?.optString("name").orEmpty())
         .filter { it.isNotBlank() }.joinToString("  ·  ")
     Surface(
         onClick = onOpen,
@@ -329,7 +342,7 @@ private fun RecordCard(record: JSONObject, onOpen: () -> Unit) {
                 BankScoreLabel(record.optInt("score"), record.optBoolean("risk"))
             }
             Text(question.optString("title"), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium)
-            val actual = record.optString("actual").ifBlank { translated(record.optString("stage")) }
+            val actual = record.optString("actual").takeIf(String::isNotBlank) ?: translated(record.optString("stage"))
             if (actual.isNotBlank()) {
                 Text(actual, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             }
@@ -352,7 +365,7 @@ private fun RecordCard(record: JSONObject, onOpen: () -> Unit) {
 
 /** 用法：传入历史播放快照 playback，返回当前语言下的语种、说话人和场景摘要。缺失项不作推断。 */
 @Composable
-private fun playbackProfile(playback: JSONObject): String {
+internal fun playbackProfile(playback: JSONObject): String {
     val locale = playback.optString("locale")
     val speaker = playback.optString("speaker")
     val scene = playback.optString("scene")
@@ -372,8 +385,6 @@ private fun recordedVolume(playback: JSONObject, key: String): String {
 /** 用法：传入保存时的 playback 只读快照。展示真实播放文稿和当时的混音参数，无返回值。 */
 @Composable
 private fun PlaybackDetails(playback: JSONObject) {
-    HorizontalDivider()
-    Text(tr("播放信息", "Playback"), fontWeight = FontWeight.Bold)
     val turn = playback.optInt("turn")
     val caption = if (turn > 0) tr("第 $turn 轮播放原文", "Spoken text · Turn $turn") else tr("播放原文", "Spoken text")
     RecordField(caption, playback.optString("text"))
@@ -388,9 +399,66 @@ private fun PlaybackDetails(playback: JSONObject) {
     if (!playback.isNull("speed")) RecordField(tr("语速", "Speed"), playback.optString("speed") + "×")
     RecordField(tr("人声音量", "Speech volume"), recordedVolume(playback, "speech"))
     if (playback.optString("scene") != "quiet") {
-        RecordField(tr("背景音量", "Background volume"), recordedVolume(playback, "noise"))
-        if (!playback.isNull("snr")) RecordField(tr("目标信噪比", "Target SNR"), playback.optString("snr") + " dB")
+        if (playback.isNull("snr")) RecordField(tr("背景音量", "Background volume"), recordedVolume(playback, "noise"))
+        else RecordField(tr("目标信噪比", "Target SNR"), playback.optString("snr") + " dB")
     }
+    playback.optJSONObject("timing")?.let { timing ->
+        TimingSummary(playback)
+        timing.optJSONArray("interruptActualMs")?.let { delays ->
+            val values = (0 until delays.length()).mapNotNull { index ->
+                (delays.opt(index) as? Number)?.toLong()?.takeIf { it >= 0 }?.let { "$it ms" }
+            }
+            RecordField(tr("实际打断延时", "Actual interruption delays"), values.joinToString(" · "))
+        }
+    }
+}
+
+/** 用法：传入实测记录 record。返回 Unit，展示方案任务进度及人工确认的打断结果，缺失项不作推断。 */
+@Composable
+private fun RecordTask(record: JSONObject) {
+    val suite = record.optJSONObject("suite")
+    if (suite != null) {
+        val repeat = suite.optInt("repeat")
+        val index = suite.optInt("index")
+        val total = suite.optInt("total")
+        val description = listOf(
+            suite.optString("name"),
+            if (repeat > 0) tr("第 $repeat 次重复", "Repetition $repeat") else "",
+            if (index in 1..total) tr("任务 $index / $total", "Task $index of $total") else "",
+        ).filter(String::isNotBlank).joinToString("  ·  ")
+        RecordField(tr("测试方案", "Test suite"), description)
+    }
+    val result = when (record.optString("interruptResult")) {
+        "success" -> tr("成功", "Succeeded")
+        "failed" -> tr("失败", "Failed")
+        else -> ""
+    }
+    RecordField(tr("打断结果（人工确认）", "Interruption outcome (manual)"), result)
+}
+
+/** 用法：传入包含逐轮快照或旧版单次播放快照的 record。返回 Unit，默认展示最近一轮，可切换查看原始计时和话术。 */
+@Composable
+private fun RecordPlayback(record: JSONObject) {
+    val recent = record.optJSONObject("playback")
+    val turns = remember(record) {
+        val raw = record.optJSONArray("rounds")
+        val items = (0 until (raw?.length() ?: 0)).mapNotNull { raw?.optJSONObject(it) }
+        if (items.isEmpty()) listOfNotNull(recent) else items
+    }
+    if (turns.isEmpty()) return
+    val last = turns.indexOfLast { it.optInt("turn") == recent?.optInt("turn") }
+    var selected by rememberSaveable(record.optString("key")) { mutableIntStateOf(if (last >= 0) last else turns.lastIndex) }
+    HorizontalDivider()
+    Text(tr("播放信息", "Playback"), fontWeight = FontWeight.Bold)
+    if (turns.size > 1) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(turns.size) { i ->
+                val number = turns[i].optInt("turn", i + 1)
+                FilterChip(selected == i, onClick = { selected = i }, label = { Text(tr("第 $number 轮", "Turn $number")) })
+            }
+        }
+    }
+    PlaybackDetails(turns.getOrElse(selected) { turns.last() })
 }
 
 /** 用法：详情传入字段名 label 与实际内容 value，空值自动略过，返回 Unit。 */
@@ -409,7 +477,7 @@ private fun RecordField(label: String, value: String) {
  * onClose 关闭详情，onRetest 仅请求打开当前原题，不修改本次结果。返回 Unit。
  */
 @Composable
-private fun RecordDetails(
+internal fun RecordDetails(
     record: JSONObject,
     categories: Map<String, String>,
     canRetest: Boolean,
@@ -431,6 +499,7 @@ private fun RecordDetails(
                     Text(q.optString("title"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     BankScoreLabel(record.optInt("score"), record.optBoolean("risk"))
                     RecordField(tr("测试时间", "Test time"), record.optString("time"))
+                    RecordTask(record)
                     RecordField(tr("异常环节", "Failure stage"), translated(record.optString("stage")))
                     RecordField(tr("实际回复与现象", "Response and observations"), record.optString("actual"))
                     RecordField(tr("备注与证据", "Notes and evidence"), record.optString("notes"))
@@ -441,7 +510,7 @@ private fun RecordDetails(
                             record.optString(key).takeIf { it.isNotBlank() }?.let { "$name $it $seconds" }
                         }
                     RecordField(tr("耗时", "Timing"), timings.joinToString("  ·  "))
-                    record.optJSONObject("playback")?.let { PlaybackDetails(it) }
+                    RecordPlayback(record)
                     if (environmentNames.keys.any { env.optString(it).isNotBlank() }) {
                         HorizontalDivider()
                         Text(tr("测试环境", "Test environment"), fontWeight = FontWeight.Bold)

@@ -3,6 +3,9 @@ package com.xdt.toytests
 import kotlin.math.log10
 import kotlin.math.max
 
+/** 单帧计时快照。时间均为开机后经过的毫秒数，无回话时首尾时间为空，active 代表本帧仍有声。 */
+internal data class ReplyWindow(val time: Long, val first: Long?, val last: Long?, val active: Boolean)
+
 /**
  * 一轮回话的本地检测器。用法：每轮新建一个实例，按时间顺序交给 accept 完整的 20 毫秒单声道帧。
  * quietMs 是认定回话结束所需的连续安静毫秒数。仅检测声音活动，无法识别具体词句或区分玩具与旁人。
@@ -28,6 +31,7 @@ internal class ReplyDetector(private val quietMs: Int = 2_000) {
         private set
     private var elapsed = 0
     private var replyStart = 0
+    private var onset = 0
     private var quiet = 0
     private var pending = 0
     private var floorDb = -64.0
@@ -38,6 +42,17 @@ internal class ReplyDetector(private val quietMs: Int = 2_000) {
     private var activity = 0
     private var periodic = 0
     private var peaks = 0
+
+    /**
+     * 用法：传入第一帧起点 origin，与手机播放结束时间使用同一单调时钟。
+     * 返回有声区间，不计起声确认延迟、末尾安静和候选噪声。停顿间隙仍计入整段回答的时长。
+     */
+    fun window(origin: Long): ReplyWindow {
+        val now = origin + elapsed
+        if (replyStart == 0) return ReplyWindow(now, null, null, false)
+        return ReplyWindow(now, origin + onset, now - quiet - pending * FRAME_MS,
+            state == "speaking" && quiet == 0 && pending == 0)
+    }
 
     /**
      * 用法：传入一帧 16 位 samples。返回新事件，状态未改变或本轮已经结束时返回 null。
@@ -61,6 +76,8 @@ internal class ReplyDetector(private val quietMs: Int = 2_000) {
         if (state == "waiting") {
             if (heardReply(level)) {
                 replyStart = elapsed
+                // 最近窗口内最早的有声帧即首响估计，避免把确认所需的 180～240 毫秒也算作等待。
+                onset = elapsed - (Int.SIZE_BITS - activity.countLeadingZeroBits()) * FRAME_MS
                 return change("speaking")
             }
             return if (elapsed >= WAIT_MS) change("timeout") else null
