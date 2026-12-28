@@ -54,6 +54,10 @@ private val night = darkColorScheme(
 internal fun tr(zh: String, en: String): String = if (LocalEnglish.current) en else zh
 
 private val sharedLabels = mapOf(
+    "题库分组未保存，请检查名称和剩余空间" to "Could not save the collection. Check its name and available storage.",
+    "题库分组未能删除，原数据已保留" to "Could not delete this collection. Your data was kept.",
+    "已删除题库分组，原题和记录均已保留" to "Collection deleted. Questions and results were kept.",
+    "题目已保存，可以继续添加" to "Saved. Ready for another question.",
     "暂无需要复测的失败题目" to "No failed questions to retest",
     "方案未能保存" to "Could not save suite", "方案未能删除" to "Could not delete suite",
     "方案已保存" to "Suite saved", "进度未能删除" to "Could not delete progress",

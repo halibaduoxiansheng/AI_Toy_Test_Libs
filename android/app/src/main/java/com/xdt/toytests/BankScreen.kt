@@ -211,14 +211,18 @@ private fun buildBankEntries(
  * @param records 当前数据集中的全部测试记录，按保存顺序排列。
  * @param categories 分类编号与中文名称的对应关系。
  * @param onOpen 用户选题时依次传出筛选后的永久标识列表、当前选中的永久标识。
- * @param onQueue 多选后点开始或方案选题完成时传出排好顺序的有效标识。
- * @param initialQueue 从测试方案进入时传入的已选题目，打开时以副本编辑，不改原方案。
+ * @param onQueue 多选后点开始或确认选题时传出排好顺序的有效标识。
+ * @param initialQueue 从测试方案或分组管理进入时传入的已选题目，打开时以副本编辑。
  * @param onCancelPick 非空时仅展示多选界面，关闭或返回时通过此回调放弃本次选题。
- * @param onNew 用户点新增题目时由外层打开编辑页。
+ * @param groups 当前题库的分组，同一道题可同时属于多个分组。
+ * @param initialGroup 初始分组标识，空值表示全部题库，空串表示未分组。
+ * @param onManageGroups 可选的管理入口，交给上层管理题库名称及关联。
+ * @param pickTitle 由分组管理传入目标题库名称，此时允许确认空列表，移除全部关联。
+ * @param onNew 用户点新建时依次传出当前分组标识与新题默认地区，由外层选择新建类型。
  * @return 无返回值，负责展示列表与响应筛选。
  */
 @Composable
-fun BankScreen(
+internal fun BankScreen(
     questions: List<JSONObject>,
     records: List<JSONObject>,
     categories: Map<String, String>,
@@ -226,18 +230,24 @@ fun BankScreen(
     onQueue: (List<String>) -> Unit,
     initialQueue: List<String> = emptyList(),
     onCancelPick: (() -> Unit)? = null,
-    onNew: () -> Unit,
+    groups: List<QuestionGroup> = emptyList(),
+    initialGroup: String? = null,
+    onManageGroups: (() -> Unit)? = null,
+    pickTitle: String? = null,
+    onNew: (String?, String) -> Unit,
 ) {
     val picking = onCancelPick != null
-    var language by rememberSaveable { mutableStateOf(if (picking) "" else "zh") }
+    val editingGroup = picking && pickTitle != null
+    var selectedGroup by rememberSaveable(initialGroup) { mutableStateOf(initialGroup) }
+    var language by rememberSaveable(initialGroup) { mutableStateOf(if (picking || initialGroup != null) "" else "zh") }
     var query by rememberSaveable { mutableStateOf("") }
     var quick by rememberSaveable { mutableStateOf(false) }
     var category by rememberSaveable { mutableStateOf("") }
-    var region by rememberSaveable { mutableStateOf("") }
+    var region by rememberSaveable(initialGroup) { mutableStateOf("") }
     var result by rememberSaveable { mutableStateOf("") }
     // 只保留有序标识，避免把原题、历史记录或筛选结果一起写入界面恢复数据。
     var selecting by rememberSaveable { mutableStateOf(picking) }
-    var reviewing by rememberSaveable { mutableStateOf(picking && initialQueue.isNotEmpty()) }
+    var reviewing by rememberSaveable { mutableStateOf(picking && !editingGroup && initialQueue.isNotEmpty()) }
     var savedQueue by rememberSaveable { mutableStateOf<List<String>>(ArrayList(initialQueue.distinct())) }
     val bankState = rememberLazyListState()
     val reviewState = rememberLazyListState()
@@ -248,6 +258,19 @@ fun BankScreen(
 
     // 编辑、删除题目后以当前整库解析清单。跨语种或改变筛选时，不可用当前筛选结果裁剪已选项。
     val byUid = remember(entries) { entries.associateBy { it.uid } }
+    val groupIndex = remember(entries, groups) { BankGroupIndex(byUid.keys, groups) }
+    val group = groupIndex.resolve(selectedGroup)
+    val scoped = remember(groupIndex, group) {
+        if (group == null) entries else groupIndex.ids(group).map { byUid.getValue(it) }
+    }
+    // 分组管理页面允许删组，返回后不能继续用失效标识筛选或创建新题。
+    LaunchedEffect(group, selectedGroup) {
+        if (group != selectedGroup) {
+            selectedGroup = group
+            language = ""
+            region = ""
+        }
+    }
     val queue = remember(byUid, savedQueue) { savedQueue.filter { it in byUid } }
     val positions = remember(queue) { queue.withIndex().associate { it.value to it.index + 1 } }
     val chosen = remember(byUid, queue) { queue.map { byUid.getValue(it) } }
@@ -255,9 +278,9 @@ fun BankScreen(
         if (savedQueue.size != queue.size) savedQueue = ArrayList(queue)
         if (queue.isEmpty()) reviewing = false
     }
-    val filtered = remember(entries, language, query, quick, category, region, result) {
+    val filtered = remember(scoped, language, query, quick, category, region, result) {
         val words = bankText(query).split(Regex("\\s+")).filter { it.isNotBlank() }
-        entries.filter { entry ->
+        scoped.filter { entry ->
             val question = entry.question
             (language.isEmpty() || question.getString("lang") == language) &&
                 (!quick || question.optBoolean("quick")) &&
@@ -268,7 +291,7 @@ fun BankScreen(
         }
     }
     val done = filtered.count { it.score > 0 }
-    val hasFilters = query.isNotEmpty() || quick || category.isNotEmpty() || region.isNotEmpty() || result.isNotEmpty()
+    val hasFilters = group != null || query.isNotEmpty() || quick || category.isNotEmpty() || region.isNotEmpty() || result.isNotEmpty()
     val colors = MaterialTheme.colorScheme
 
     val focus = LocalFocusManager.current
@@ -287,7 +310,7 @@ fun BankScreen(
         // 标题及清单操作始终可见，搜索、筛选和进度随题卡滚动，软键盘弹出时仍可查看命中项。
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = if (selecting) 4.dp else 16.dp, end = 16.dp)
-                .padding(vertical = 6.dp),
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selecting) {
@@ -304,23 +327,32 @@ fun BankScreen(
             }
             BoxWithConstraints(Modifier.weight(1f)) {
                 val compact = maxWidth < 164.dp
+                val narrow = maxWidth < 126.dp
                 val title = when {
                     selecting -> tr("已选 ${queue.size} 题", "${queue.size} selected")
                     maxWidth < 112.dp -> tr("题库", "Library")
                     compact -> tr("对话题库", "Questions")
                     else -> tr("对话题库", "Question bank")
                 }
-                Text(
-                    title,
-                    style = when {
-                        maxWidth < 126.dp -> MaterialTheme.typography.titleMedium
-                        compact -> MaterialTheme.typography.titleLarge
-                        else -> MaterialTheme.typography.headlineSmall
-                    },
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column {
+                    if (editingGroup) {
+                        Text(pickTitle.orEmpty(), style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text(
+                        title,
+                        style = when {
+                            editingGroup -> MaterialTheme.typography.labelMedium
+                            narrow -> MaterialTheme.typography.titleMedium
+                            compact -> MaterialTheme.typography.titleLarge
+                            else -> MaterialTheme.typography.headlineSmall
+                        },
+                        color = if (editingGroup) colors.primary else colors.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (showTop) {
                 IconButton(onClick = { scope.launch { listState.animateScrollToItem(0) } }) {
@@ -337,7 +369,7 @@ fun BankScreen(
                         focus.clearFocus()
                         onQueue(queue.toList())
                     },
-                    enabled = queue.isNotEmpty(),
+                    enabled = editingGroup || queue.isNotEmpty(),
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                 ) {
@@ -362,14 +394,17 @@ fun BankScreen(
                 }
                 Spacer(Modifier.width(4.dp))
                 Row(
-                    Modifier.glass(16).clickable(role = Role.Button, onClick = onNew)
+                    Modifier.glass(16).clickable(role = Role.Button) {
+                        focus.clearFocus()
+                        onNew(group, bankNewRegion(language, region))
+                    }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Icons.Rounded.Add, null, Modifier.size(19.dp), tint = colors.primary)
                     Text(
-                        tr("新增题目", "New"),
+                        tr("新建", "New"),
                         color = colors.primary,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
@@ -401,24 +436,54 @@ fun BankScreen(
                     savedQueue = arrayListOf()
                 },
             )
+            Text(
+                when {
+                    editingGroup -> tr("点选后按「确认选题」。取消勾选只会移出本题库。",
+                        "Tap questions, then Done. Unchecking only removes them from this collection.")
+                    reviewing -> tr("用「上移」「下移」排序，点题目可取消勾选。",
+                        "Use Up and Down to reorder. Tap a question to remove it.")
+                    else -> tr("按播放顺序点选题目，点「查看清单」可排序。",
+                        "Tap questions in playback order. Tap Review to reorder.")
+                },
+                modifier = Modifier.padding(start = 19.dp, end = 19.dp, top = 4.dp, bottom = 6.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
         }
 
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (!reviewing) item(key = "languages") {
-                LanguageSelector(
-                    language, quick,
-                    onLanguage = { code ->
-                        if (language != code) {
-                            language = code
-                            region = ""
-                        }
-                    },
-                    onQuick = { quick = it },
-                )
+                Column(Modifier.fillMaxWidth().glass(21)) {
+                    BankGroupSelector(
+                        groupIndex, group,
+                        onSelect = { next ->
+                            focus.clearFocus()
+                            if (next != group) {
+                                selectedGroup = next
+                                // 切换题库时先显示其全部语种。保留原搜索、分类、快测与结果条件。
+                                language = ""
+                                region = ""
+                            }
+                            scope.launch { listState.scrollToItem(0) }
+                        },
+                        onManage = onManageGroups?.let { manage -> { focus.clearFocus(); manage() } },
+                    )
+                    HorizontalDivider(Modifier.padding(horizontal = 15.dp), color = colors.onSurface.copy(alpha = .1f))
+                    LanguageSelector(
+                        language, quick,
+                        onLanguage = { code ->
+                            if (language != code) {
+                                language = code
+                                region = ""
+                            }
+                        },
+                        onQuick = { quick = it },
+                    )
+                }
             }
             if (!reviewing) item(key = "search") {
                 Column(Modifier.fillMaxWidth().glass(21)) {
@@ -443,7 +508,8 @@ fun BankScreen(
             }
             if (!reviewing) item(key = "progress") {
                 BankProgress(done, filtered.size, hasFilters || filtered.isEmpty()) {
-                    if (filtered.isEmpty()) language = ""
+                    if (group != null || filtered.isEmpty()) language = ""
+                    selectedGroup = null
                     query = ""
                     quick = false
                     category = ""
@@ -463,8 +529,15 @@ fun BankScreen(
                     ) {
                         Icon(Icons.Rounded.SearchOff, contentDescription = null, tint = colors.primary)
                         Text(
-                            if (entries.isEmpty()) tr("题库为空，可新增题目或导入备份。", "Add a question or import a backup to get started.")
-                            else tr("没有匹配的题目，试试切换语言或清空筛选。", "No matches. Try another language or reset the filters."),
+                            when {
+                                entries.isEmpty() -> tr("题库为空，可新增题目或导入备份。", "Add a question or import a backup to get started.")
+                                group == "" && scoped.isEmpty() -> tr("所有题目都已分组。切换到「全部题库」查看。",
+                                    "All questions are grouped. Choose All questions to see them.")
+                                scoped.isEmpty() && onManageGroups != null -> tr("这里还没有题目。点「管理题库」添加已有题目。",
+                                    "This collection is empty. Tap Manage to add questions.")
+                                scoped.isEmpty() -> tr("这里还没有题目，试试切换题库。", "This collection is empty. Choose another collection.")
+                                else -> tr("没有匹配的题目，试试切换语言或清空筛选。", "No matches. Try another language or reset the filters.")
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurfaceVariant,
                         )
@@ -525,7 +598,7 @@ private fun QueueControls(
 ) {
     val padding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 10.dp).glass(18),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).glass(18),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (reviewing) {
@@ -565,7 +638,7 @@ private fun LanguageSelector(language: String, quick: Boolean, onLanguage: (Stri
     val colors = MaterialTheme.colorScheme
     val active = Brush.verticalGradient(listOf(colors.primary, colors.primary.copy(alpha = .88f)))
     Row(
-        Modifier.fillMaxWidth().glass(21).padding(5.dp),
+        Modifier.fillMaxWidth().padding(5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {

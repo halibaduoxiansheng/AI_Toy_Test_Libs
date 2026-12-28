@@ -15,17 +15,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Mic
@@ -38,7 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -152,8 +144,9 @@ internal class RecordingDrafts(
         private set
     var working by mutableStateOf(false)
         private set
-    var preview by mutableStateOf(false)
+    var previewName by mutableStateOf("")
         private set
+    val preview get() = previewName.isNotEmpty()
     var error by mutableStateOf("")
     val busy get() = recording || working
     var startedAt = 0L
@@ -175,20 +168,48 @@ internal class RecordingDrafts(
         error = ""
     }
 
-    /** 用法：提交前传入通过题库校验的 item。返回仍与语言、轮次和原话一致的录音映射，排除所删或被改写的轮次。 */
+    /**
+     * 用法：插入或删除轮次时传入受影响且仍会与别轮重名的旧键 keys。无返回值。
+     * 同一句话可能重复出现，不能让后一轮移位后误用前一轮的录音。只在草稿内暂时解除匹配，
+     * 保留文件到用户确认保存或撤销编辑，沿用原先的失效确认与事务清理逻辑。
+     */
+    fun detach(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        val next = entries.toMutableMap()
+        for (key in keys) {
+            val name = next.remove(key) ?: continue
+            next["removed-$name"] = name
+        }
+        entries = next
+    }
+
+    /**
+     * 用法：提交前传入通过题库校验的 item。返回仍与语言、轮次和原话一致的录音映射快照。
+     * 排除被删或改写的轮次，但不在这里修改草稿。写入失败后仍可恢复原话、试听或重新保存。
+     */
     fun submit(item: JSONObject): Map<String, String> {
         stopPreview()
         if (entries.isEmpty()) return emptyMap()
         val lang = item.getString("lang")
         val lines = item.getString("prompt").lines()
         val valid = lines.mapIndexedTo(mutableSetOf()) { turn, text -> recordingKey(lang, turn, text) }
-        val current = entries.filterKeys { it in valid }
-        // 只清理本次新录制且已失效的草稿。原有录音即使已失效也保留到数据库事务成功后再清理。
-        for (name in entries.values) {
-            if (name !in original.values && name !in current.values) library.file(name).delete()
+        return entries.filterKeys { it in valid }
+    }
+
+    /**
+     * 用法：保存时传入 submit 返回的映射 kept，删除整题时传空映射。
+     * 返回无参、无返回值的清理动作，仅在题目与录音索引事务成功后调用，失败时直接丢弃此动作。
+     * 已提交的旧文件交给持久化层统一回收。只捕获文件管理器和本次无效草稿名，不在后台读取界面状态。
+     */
+    fun cleanupAfterCommit(kept: Map<String, String>): () -> Unit {
+        val obsolete = entries.values.toSet() - original.values.toSet() - kept.values.toSet()
+        val files = library
+        return {
+            for (name in obsolete) {
+                // 事务已提交，个别临时文件清理失败不能让界面误报保存失败或干扰其它草稿。
+                runCatching { files.file(name).delete() }
+            }
         }
-        entries = entries.filterValues { it in original.values || it in current.values }
-        return current
     }
 
     /** 用法：明确放弃编辑时调用，无参数和返回值。销毁界面可能源于旋转或异步提交成功，不能把销毁等同于取消。 */
@@ -283,13 +304,14 @@ internal class RecordingDrafts(
 
     /** 用法：传入当前录音的私有文件名 name 切换试听。无返回值，使用异步准备并核对播放器实例，避免切换后播放旧音频。 */
     fun togglePreview(name: String) {
-        if (preview) return stopPreview()
+        if (previewName == name) return stopPreview()
         if (busy) return
+        stopPreview()
         error = ""
         try {
             val audio = MediaPlayer()
             player = audio
-            preview = true
+            previewName = name
             audio.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             audio.setOnPreparedListener {
@@ -322,7 +344,7 @@ internal class RecordingDrafts(
     fun stopPreview() {
         val old = player
         player = null
-        preview = false
+        previewName = ""
         runCatching { old?.release() }
     }
 
@@ -410,34 +432,40 @@ private fun RecordingDialog(state: RecordingDrafts, turn: Int, prompt: String) {
     )
 }
 
+/** 每个编辑页共享一对系统选择器，避免滚动时销毁某轮卡片导致权限或文档结果丢失。 */
+internal class RecordingActions(
+    val turn: Int,
+    val waiting: Boolean,
+    val record: (Int, String) -> Unit,
+    val open: (Int, String) -> Unit,
+    val preview: (Int, String) -> Unit,
+    val remove: (Int, String) -> Unit,
+)
+
 /**
- * 用法：在逐轮提问后传入草稿控制器 state、题目语种 lang 和去掉空行的原话列表 prompts。
- * 无返回值。系统授权和选取文档返回时再次核对目标键，防止重建界面后写入其它轮次。
+ * 用法：在编辑页传入录音草稿 state、题目语种 lang 及包含未填写轮次的 prompts。
+ * 返回逐轮共用的操作入口。系统授权和选取文档返回时再次核对目标键，防止重建界面后写入其它轮次。
  */
 @Composable
-internal fun RecordingEditor(state: RecordingDrafts, lang: String, prompts: List<String>) {
+internal fun rememberRecordingActions(state: RecordingDrafts, lang: String, prompts: List<String>): RecordingActions {
     val context = LocalContext.current
-    var selected by rememberSaveable { mutableIntStateOf(0) }
-    val index = selected.coerceIn(0, prompts.lastIndex.coerceAtLeast(0))
-    val prompt = prompts.getOrNull(index).orEmpty()
-    val key = remember(lang, index, prompt) { if (prompt.isEmpty()) "" else recordingKey(lang, index, prompt) }
-    val name = state.entries[key]
+    var selected by rememberSaveable { mutableIntStateOf(-1) }
     var target by rememberSaveable { mutableStateOf("") }
     var confirmRemoval by rememberSaveable { mutableStateOf("") }
+    val prompt = prompts.getOrNull(selected).orEmpty().trim()
+    val key = remember(lang, selected, prompt) { if (prompt.isBlank()) "" else recordingKey(lang, selected, prompt) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (target.isNotEmpty() && target == key) {
+        if (target.isNotEmpty() && target == key && !state.busy) {
             if (granted) state.start(key) else state.error = "permission"
         }
         target = ""
     }
     val choose = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && target.isNotEmpty() && target == key) state.attach(key, uri)
+        if (uri != null && target.isNotEmpty() && target == key && !state.busy) state.attach(key, uri)
         target = ""
     }
-    DisposableEffect(key) {
-        onDispose { state.stopPreview() }
-    }
-    if (state.recording) RecordingDialog(state, index + 1, prompt)
+
+    if (state.recording) RecordingDialog(state, selected + 1, prompt)
     if (confirmRemoval.isNotEmpty() && confirmRemoval == key) {
         AlertDialog(
             onDismissRequest = { confirmRemoval = "" },
@@ -452,76 +480,85 @@ internal fun RecordingEditor(state: RecordingDrafts, lang: String, prompts: List
         )
     }
 
+    return RecordingActions(
+        turn = selected,
+        waiting = target.isNotEmpty(),
+        record = { index, id ->
+            selected = index
+            state.stopPreview()
+            state.error = ""
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                state.start(id)
+            } else {
+                target = id
+                try {
+                    permission.launch(Manifest.permission.RECORD_AUDIO)
+                } catch (_: Exception) {
+                    target = ""
+                    state.error = "permission"
+                }
+            }
+        },
+        open = { index, id ->
+            selected = index
+            state.stopPreview()
+            state.error = ""
+            target = id
+            try {
+                choose.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/mp4", "audio/x-m4a", "audio/m4a"))
+            } catch (_: Exception) {
+                target = ""
+                state.error = "format"
+            }
+        },
+        preview = { index, name ->
+            selected = index
+            state.togglePreview(name)
+        },
+        remove = { index, id ->
+            selected = index
+            state.stopPreview()
+            confirmRemoval = id
+        },
+    )
+}
+
+/**
+ * 用法：放在每轮输入框下方。state 是录音草稿，actions 为共享入口，lang 为语种，index 从零开始，prompt 为该轮原文。
+ * 无返回值。已保存与新录音使用相同的匹配规则，只在对应轮次显示试听、移除、读取进度和错误。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RecordingEditor(state: RecordingDrafts, actions: RecordingActions, lang: String, index: Int, prompt: String) {
+    val id = remember(lang, index, prompt) { if (prompt.isBlank()) "" else recordingKey(lang, index, prompt) }
+    val name = state.entries[id]
     val colors = MaterialTheme.colorScheme
-    val ready = !state.busy && target.isEmpty()
-    Column(Modifier.fillMaxWidth().glass().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(tr("逐轮录音（可选）", "Turn recordings (optional)"), style = MaterialTheme.typography.titleMedium)
-        Text(
-            tr("录音只保存在本机，不随 JSON 导出。每轮最多 3 分钟、32 MiB，可导入 MP3、WAV 或 M4A。",
-                "Clips stay on this device and are excluded from JSON backups. MP3, WAV or M4A, up to 3 minutes and 32 MiB per turn."),
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-        )
-        if (prompts.isEmpty()) {
-            Text(tr("请先填写逐轮提问。", "Add a prompt to record a turn."), color = colors.primary)
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                IconButton(onClick = { selected = index - 1; state.error = "" }, enabled = ready && index > 0) {
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, tr("上一轮", "Previous turn"))
-                }
-                val count = prompts.size
-                val turn = index + 1
-                Text(tr("第 $turn / $count 轮", "Turn $turn of $count"), style = MaterialTheme.typography.titleSmall)
-                IconButton(onClick = { selected = index + 1; state.error = "" }, enabled = ready && index < prompts.lastIndex) {
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, tr("下一轮", "Next turn"))
-                }
+    val ready = id.isNotBlank() && !state.busy && !actions.waiting
+    val compact = PaddingValues(horizontal = 7.dp, vertical = 4.dp)
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        TextButton(onClick = { actions.record(index, id) }, enabled = ready, contentPadding = compact) {
+            Icon(Icons.Rounded.Mic, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(if (name == null) tr("录音", "Record") else tr("重录", "Retake"))
+        }
+        TextButton(onClick = { actions.open(index, id) }, enabled = ready, contentPadding = compact) {
+            Icon(Icons.Rounded.UploadFile, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(tr("导入", "Import"))
+        }
+        if (name != null) {
+            val playing = state.previewName == name
+            TextButton(onClick = { actions.preview(index, name) }, enabled = ready, contentPadding = compact) {
+                Icon(if (playing) Icons.Rounded.Stop else Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (playing) tr("停止", "Stop") else tr("试听", "Preview"))
             }
-            Text(prompt, style = MaterialTheme.typography.bodyLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = {
-                        state.stopPreview()
-                        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            state.start(key)
-                        } else {
-                            target = key
-                            permission.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
-                    enabled = ready, modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.Mic, null)
-                    Text(if (name == null) tr("录音", "Record") else tr("重录", "Retake"))
-                }
-                OutlinedButton(
-                    onClick = {
-                        state.stopPreview()
-                        target = key
-                        try {
-                            choose.launch(arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/mp4", "audio/x-m4a", "audio/m4a"))
-                        } catch (_: Exception) {
-                            target = ""
-                            state.error = "format"
-                        }
-                    },
-                    enabled = ready, modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.UploadFile, null)
-                    Text(tr("导入", "Import"))
-                }
-            }
-            if (name != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { state.togglePreview(name) }, enabled = ready) {
-                        Icon(if (state.preview) Icons.Rounded.Stop else Icons.Rounded.PlayArrow, null)
-                        Text(if (state.preview) tr("停止试听", "Stop") else tr("试听", "Preview"))
-                    }
-                    Text(tr("本轮已有录音", "Clip attached"), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    IconButton(onClick = { state.stopPreview(); confirmRemoval = key }, enabled = ready) {
-                        Icon(Icons.Rounded.DeleteOutline, tr("移除录音", "Remove recording"), tint = colors.error)
-                    }
-                }
+            IconButton(onClick = { actions.remove(index, id) }, enabled = ready) {
+                Icon(Icons.Rounded.DeleteOutline, tr("移除录音", "Remove recording"), tint = colors.error)
             }
         }
+    }
+    if (actions.turn == index) {
         if (state.working) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(tr("正在读取并检查音频…", "Checking audio…"), style = MaterialTheme.typography.bodySmall)

@@ -156,13 +156,13 @@ private fun ContinueCard(head: Checkpoint, bank: QuestionBank, resume: () -> Uni
 }
 
 /**
- * 用法：传入状态 model、题库 bank、页签切换 navigate、清单选择 choose、新建方案 create 和启动方案 launch。
+ * 用法：传入状态 model、题库 bank、页签切换 navigate、清单选择 choose、新建方案 create 、启动方案 launch 与统一新建入口 onNew。
  * 无返回值。首页只展示真实数据，快捷入口复用原题库精选标记、人工判定和方案检查流程。
  */
 @Composable
 internal fun HomeScreen(
     model: ToyModel, bank: QuestionBank, navigate: (Int) -> Unit, choose: (List<String>) -> Unit,
-    create: (TestSuite) -> Unit, launch: (TestSuite) -> Unit,
+    create: (TestSuite) -> Unit, launch: (TestSuite) -> Unit, onNew: () -> Unit,
 ) {
     val today = LocalDate.now()
     val english = LocalEnglish.current
@@ -180,6 +180,12 @@ internal fun HomeScreen(
                     Text(date, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
                     Text(tr("语音测试台", "Voice lab"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 }
+                Button(onClick = onNew, contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)) {
+                    Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(tr("新建", "New"))
+                }
+                Spacer(Modifier.width(6.dp))
                 TextButton(onClick = { navigate(5) }, modifier = Modifier.glass()) {
                     Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(5.dp))

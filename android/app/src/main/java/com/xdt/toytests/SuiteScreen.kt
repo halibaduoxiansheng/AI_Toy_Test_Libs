@@ -116,7 +116,8 @@ internal fun SuiteScreen(
             },
             initialQueue = draft.ids,
             onCancelPick = { picking = false },
-            onNew = {},
+            groups = bank.groups,
+            onNew = { _, _ -> },
         )
         return
     }

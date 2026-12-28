@@ -149,9 +149,47 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
     var queue by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var seed by rememberSaveable { mutableStateOf<String?>(null) }
     var launching by rememberSaveable { mutableStateOf<String?>(null) }
+    var newMenu by rememberSaveable { mutableStateOf(false) }
+    var naming by rememberSaveable { mutableStateOf(false) }
+    var contextGroup by rememberSaveable { mutableStateOf<String?>(null) }
+    var region by rememberSaveable { mutableStateOf("CN") }
+    var groupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var groupOrigin by rememberSaveable { mutableIntStateOf(1) }
+    var suiteOrigin by rememberSaveable { mutableIntStateOf(2) }
+    val newItem: (String?, String) -> Unit = { group, area ->
+        contextGroup = group
+        region = area
+        newMenu = true
+    }
+    val manage: (String?) -> Unit = { id ->
+        groupOrigin = page
+        groupId = id
+        navigate(8)
+    }
     val openSuite: (TestSuite) -> Unit = {
+        // 每次从入口启动的都是独立编辑副本，不能让上次未保存的选项套用到新题库。
+        holder.removeState(7)
+        suiteOrigin = if (page == 7) 2 else page
         seed = it.toJson().toString()
         navigate(7)
+    }
+    if (newMenu) {
+        val current = bank.groups.firstOrNull { it.id == contextGroup }
+        NewItemMenu(current, close = { newMenu = false },
+            write = {
+                newMenu = false
+                model.newQuestion(region, setOfNotNull(current?.id))
+            },
+            group = { newMenu = false; naming = true },
+            suite = {
+                newMenu = false
+                openSuite(TestSuite(name = current?.name.orEmpty(), ids = current?.ids.orEmpty()))
+            },
+            manage = { newMenu = false; manage(current?.id) })
+    }
+    if (naming) GroupNameDialog(model, dismiss = { naming = false }) { group ->
+        naming = false
+        manage(group.id)
     }
     val launch: (TestSuite) -> Unit = { launching = it.toJson().toString() }
     val choose: (List<String>) -> Unit = { queue = ArrayList(it) }
@@ -173,15 +211,20 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
     }
     if (selected != null && model.plan.showReview) PendingReview(model, bank)
     when {
-        model.editing -> EditorScreen(
-            original = selected,
-            questions = bank.questions,
-            categories = model.categories,
-            onCancel = { model.edit(false) },
-            onSave = model::saveQuestion,
-            records = bank.records,
-            onDelete = { model.saveQuestion(null) },
-        )
+        model.editing -> key(model.editorSession) {
+            EditorScreen(
+                original = selected,
+                questions = bank.questions,
+                categories = model.categories,
+                onCancel = { model.edit(false) },
+                onSave = model::saveQuestion,
+                records = bank.records,
+                onDelete = { afterCommit -> model.saveQuestion(null, afterCommit = afterCommit) },
+                initialRegion = model.editorRegion,
+                initialGroups = model.editorGroups,
+                groupPicker = { groups, change -> EditorGroups(bank, model, groups, change) },
+            )
+        }
         selected != null -> TestScreen(
             model = model,
             bank = bank,
@@ -201,13 +244,14 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
         )
         else -> holder.SaveableStateProvider(page) {
             when (page) {
-                0 -> HomeScreen(model, bank, navigate, choose, openSuite, launch)
-                1 -> BankScreen(bank.questions, bank.records, model.categories, model::open, choose) { model.edit(true) }
+                0 -> HomeScreen(model, bank, navigate, choose, openSuite, launch) { newItem(null, "CN") }
+                1 -> BankScreen(bank.questions, bank.records, model.categories, model::open, choose,
+                    groups = bank.groups, onManageGroups = { manage(null) }, onNew = newItem)
                 2, 7 -> {
                     val initial = remember(page, seed) { if (page == 7) seed?.let { TestSuite.fromJson(JSONObject(it)) } else null }
                     key(initial?.id) {
                         SuiteScreen(bank, model.categories, model.suites, initial,
-                            { navigate(if (page == 7) 2 else 0) }, model::saveSuite, model::deleteSuite, launch)
+                            { navigate(if (page == 7) suiteOrigin else 0) }, model::saveSuite, model::deleteSuite, launch)
                     }
                 }
                 3 -> RecordsScreen(bank.records, bank.byId.keys, { model.open(listOf(it), it) }, model.categories)
@@ -218,6 +262,7 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
                     TransferScreen(model, bank)
                 }
                 6 -> FirmwareComparison(bank, { navigate(0) }, choose)
+                8 -> GroupsScreen(model, bank, groupId, { groupId = it }, { navigate(groupOrigin) }, openSuite)
                 else -> settings()
             }
         }
@@ -260,13 +305,14 @@ private fun TransferScreen(model: ToyModel, bank: QuestionBank) {
                 Text(tr("当前手机题库", "Library on this device"), style = MaterialTheme.typography.labelLarge)
                 Text(tr("${bank.questions.size} 题   ·   ${bank.records.size} 条记录", "${bank.questions.size} questions · ${bank.records.size} records"),
                     style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Text(tr("我的题库 · ${bank.groups.size} 个分组", "My collections · ${bank.groups.size}"))
                 val zh = bank.questions.count { it.optString("lang") == "zh" }
                 Text(tr("中文 $zh", "Chinese $zh") + "   /   English ${bank.questions.size - zh}")
                 bank.environment.optString("batch").takeIf { it.isNotBlank() }?.let { Text(tr("最近批次   $it", "Last batch   $it")) }
             }
         }
         Text(tr("与电脑交换数据", "Transfer to or from a computer"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Text(tr("在电脑打开「备份与恢复」。通过 JSON 传递题目、记录与测试环境，换设备前先导出。", "Use Backup & Restore on the web. Transfer questions, records and test settings in one JSON file. Export before switching devices."))
+        Text(tr("在电脑打开「备份与恢复」。通过 JSON 传递题目、分组、记录与测试环境，换设备前先导出。", "Use Backup & Restore on the web. Transfer questions, collections, records and test settings in one JSON file. Export before switching devices."))
         Button(onClick = { save.launch(backupName(false)) }, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.FileUpload, null)
             Spacer(Modifier.width(8.dp))
@@ -300,8 +346,14 @@ private fun TransferScreen(model: ToyModel, bank: QuestionBank) {
                     Text(tr("本机   ${bank.questions.size} 题 · ${bank.records.size} 条记录", "Device   ${bank.questions.size} questions · ${bank.records.size} records"))
                     Text(tr("文件   ${candidate.questions.size} 题 · ${candidate.records.size} 条记录", "File   ${candidate.questions.size} questions · ${candidate.records.size} records"),
                         fontWeight = FontWeight.Bold)
+                    Text(tr("题库分组 · 本机 ${bank.groups.size} 个，文件 ${candidate.groups.size} 个",
+                        "Collections · ${bank.groups.size} on device, ${candidate.groups.size} in file"))
+                    if (bank.groups.isNotEmpty() && candidate.groups.isEmpty()) {
+                        Text(tr("文件没有分组，替换后本机分组将清空。", "This file has no collections. Replacing will clear the current collections."),
+                            color = MaterialTheme.colorScheme.error)
+                    }
                     candidate.environment.optString("batch").takeIf { it.isNotBlank() }?.let { Text(tr("文件最近批次   $it", "Last batch in file   $it")) }
-                    Text(tr("题目、记录和测试环境将全部替换，不会合并。当前数据会自动备份，覆盖上次导入前的副本。", "This replaces all questions, records and settings without merging. The current library will become your only pre-import backup."))
+                    Text(tr("题目、分组、记录和测试环境将全部替换，不会合并。当前数据会自动备份，覆盖上次导入前的副本。", "This replaces all questions, collections, records and settings without merging. The current library will become your only pre-import backup."))
                 }
             },
             confirmButton = {

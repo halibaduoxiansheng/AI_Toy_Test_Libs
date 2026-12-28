@@ -1771,5 +1771,83 @@
       "媽咪同爸爸同一時間講緊嘢，你淨係聽媽咪講。",
       "媽咪話：「講個海底故事。」爸爸話：「今日天氣真係好。」"
     ]
+  },
+  "zh-N01": {
+    "source": [
+      "帮我记一下：明天下午三点去少年宫上书法课。"
+    ],
+    "en": [
+      "Help me remember: tomorrow at three in the afternoon I have calligraphy class at the children's palace."
+    ],
+    "yue": [
+      "幫我記低：聽日下晝三點去少年宮上書法課。"
+    ]
+  },
+  "zh-N02": {
+    "source": [
+      "油烟机开着有点吵，听好了：明天早上八点在校门口集合，记得带水彩笔。几点？带什么？"
+    ],
+    "en": [
+      "The range hood is noisy, so listen carefully: meet at the school gate at eight tomorrow morning, and bring your watercolour pens. What time? What should you bring?"
+    ],
+    "yue": [
+      "抽油煙機開住好嘈，聽清楚喇：聽朝八點喺校門口集合，記得帶水筆。幾點？帶咩？"
+    ]
+  },
+  "zh-Q01": {
+    "source": [
+      "帮我把那个关了，吵死了。"
+    ],
+    "en": [
+      "Turn that thing off, will you? It's so noisy."
+    ],
+    "yue": [
+      "幫我熄咗嗰個嘢啦，嘈死喇。"
+    ]
+  },
+  "zh-Q02": {
+    "source": [
+      "明天下午提醒我一下。"
+    ],
+    "en": [
+      "Remind me tomorrow afternoon, will you?"
+    ],
+    "yue": [
+      "聽日下晝提一提我呀。"
+    ]
+  },
+  "zh-H01": {
+    "source": [
+      "我们来玩角色扮演：你是一只怕打针的小恐龙，每句话结尾都要说“嗷”。",
+      "你为啥怕打针呀？",
+      "那打针到底疼不疼？"
+    ],
+    "en": [
+      "Let's play pretend: you're a little dinosaur who is scared of needles. End every sentence with “rawr”.",
+      "Why are you scared of needles?",
+      "Is getting a shot really painful?"
+    ],
+    "yue": [
+      "我哋玩角色扮演：你係一隻驚打針嘅小恐龍，每句結尾都要講「嗷」。",
+      "你點解驚打針呀？",
+      "咁打針到底痛唔痛呀？"
+    ]
+  },
+  "zh-H02": {
+    "source": [
+      "你最喜欢的水果是什么？",
+      "那你最喜欢的水果是什么来着？",
+      "再说一次，你最喜欢的水果是？"
+    ],
+    "en": [
+      "What's your favourite fruit?",
+      "So what's your favourite fruit again?",
+      "One more time: what's your favourite fruit?"
+    ],
+    "yue": [
+      "你最鍾意食咩水果呀？",
+      "咁你最鍾意食咩水果話？",
+      "再講一次，你最鍾意食咩水果呀？"
+    ]
   }
 }

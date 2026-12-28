@@ -1,45 +1,26 @@
 package com.xdt.toytests
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ArrowDropDown
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
@@ -118,8 +99,7 @@ internal fun createEditedQuestion(
     require(!fields["title"].isNullOrBlank() && turns.isNotEmpty() && !fields["expected"].isNullOrBlank()) {
         CONTENT_ERROR
     }
-    val tags = fields["tags"].orEmpty().split(Regex("[,，;；、\n]+"))
-        .map { it.trim().trimStart('#').trimStart() }.filter { it.isNotEmpty() }.distinct()
+    val tags = questionTags(fields["tags"].orEmpty())
     val item = original?.let { JSONObject(it.toString()) } ?: JSONObject().put("uid", UUID.randomUUID().toString())
     item.put("lang", language).put("region", region).put("cat", category).put("id", id)
     item.put("tags", JSONArray(tags)).put("quick", quick)
@@ -167,9 +147,11 @@ internal fun createEditedQuestion(
 }
 
 /**
- * 用法：在题单中新增或从单题页编辑。original 为空时新建，questions 与 records 为现有题目和历史，
- * categories 为分类代码与中文名称。onCancel 返回上一页，onSave 接收校验后的题目及逐轮私有录音文件名映射，
- * onDelete 仅在确认删除后通知外层移除原题，历史记录保留。返回值：无。
+ * 用法：original 为空时创建新题，已有题目传原对象。questions、records 用于查重和建议编号，categories 为可选分类。
+ * initialRegion 和 initialGroups 是新建时的地区及进入编辑前的分组，groupPicker 展示外层提供的分组选择器。
+ * onSave 依次接收题目、有效录音映射、是否继续添加、所选分组和提交成功后的清理动作。
+ * onCancel 放弃编辑，onDelete 请求删除原题并接收删除成功后的清理动作。
+ * 无返回值。调用方应在事务成功后才调用清理动作及切换表单，避免写入失败时丢失文字和录音。
  */
 @Composable
 internal fun EditorScreen(
@@ -177,12 +159,15 @@ internal fun EditorScreen(
     questions: List<JSONObject>,
     categories: Map<String, String>,
     onCancel: () -> Unit,
-    onSave: (JSONObject, Map<String, String>) -> Unit,
+    onSave: (JSONObject, Map<String, String>, Boolean, Set<String>, () -> Unit) -> Unit,
     records: List<JSONObject> = emptyList(),
-    onDelete: () -> Unit,
+    onDelete: (() -> Unit) -> Unit,
+    initialRegion: String = "CN",
+    initialGroups: Set<String> = emptySet(),
+    groupPicker: @Composable (Set<String>, (Set<String>) -> Unit) -> Unit = { _, _ -> },
 ) {
-    val initial = remember(original, questions, categories, records) {
-        val region = original?.getString("region") ?: "CN"
+    val initial = remember(original, questions, categories, records, initialRegion) {
+        val region = original?.getString("region") ?: initialRegion.takeIf { it in editorRegions } ?: "CN"
         val category = original?.getString("cat") ?: categories.keys.first()
         val tags = original?.optJSONArray("tags") ?: JSONArray()
         buildMap {
@@ -191,19 +176,30 @@ internal fun EditorScreen(
             put("id", original?.getString("id") ?: suggestedNumber(region, category, questions, records))
             put("tags", (0 until tags.length()).joinToString("，") { tags.getString(it) })
             for (key in mainFields) put(key, original?.optString(key).orEmpty())
+            put("prompt", promptLines(original?.optString("prompt").orEmpty()).joinToString("\n"))
             for (key in translationFields) put("cn_$key", original?.optJSONObject("cn")?.optString(key).orEmpty())
             for (key in spokenFields) put("spoken_$key", original?.optJSONObject("spoken")?.optString(key).orEmpty())
         }
     }
     val originalQuick = original?.optBoolean("quick") == true
     val recordings = rememberRecordingDrafts(original?.getString("uid"))
+    var groups by rememberSaveable { mutableStateOf<List<String>>(ArrayList(initialGroups)) }
     var changes by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
     var quick by rememberSaveable { mutableStateOf(originalQuick) }
     var error by rememberSaveable { mutableStateOf("") }
+    var errorField by rememberSaveable { mutableStateOf("") }
+    var advanced by rememberSaveable { mutableStateOf(false) }
     var showTranslation by rememberSaveable { mutableStateOf(false) }
+    var exampleUsed by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     var confirmCancel by rememberSaveable { mutableStateOf(false) }
+    var deleteTurn by rememberSaveable { mutableIntStateOf(-1) }
     var pendingItem by remember { mutableStateOf<JSONObject?>(null) }
+    var pendingMore by remember { mutableStateOf(false) }
+    var destination by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    val scroll = rememberLazyListState()
+    val focusField: (String) -> Modifier = { if (destination == it) Modifier.focusRequester(focus) else Modifier }
 
     // 原英文发生变化时，避免沿用不再匹配的旧译文。用户已重新填写的内容优先，撤回原文改动可恢复译文。
     val fields = (initial + changes).toMutableMap()
@@ -231,23 +227,127 @@ internal fun EditorScreen(
         }
     }
     val category = fields.getValue("cat")
+    val lang = if (region == "CN") "zh" else "en"
+    val example = editorExample(region)
+    // 编辑时保留空白卡片和原始空格，避免输入途中轮次提前合并，改变后续录音的索引。
+    val turns = remember(fields["prompt"]) { fields.getValue("prompt").lines() }
+    val actions = rememberRecordingActions(recordings, lang, turns)
+    val available = !recordings.busy && !actions.waiting
     val update: (String, String) -> Unit = { key, value ->
         error = ""
+        errorField = ""
+        if (key == "prompt" || key == "expected") exampleUsed = false
+        if (key == "prompt" || key == "region") {
+            recordings.stopPreview()
+            recordings.error = ""
+        }
         changes = changes + (key to value)
         if (key == "cat" || (key == "region" && (region == "CN") != (value == "CN"))) {
             val nextRegion = changes["region"] ?: region
             val nextCategory = changes["cat"] ?: category
-            val number = suggestedNumber(nextRegion, nextCategory, questions, records)
-            changes = changes + ("id" to number)
+            changes = changes + ("id" to suggestedNumber(nextRegion, nextCategory, questions, records))
         }
+    }
+    val updateTurns: (List<String>, Int) -> Unit = { next, shift ->
+        // 结构变化时相同句子可能占用被删除轮次的旧键，先解除冲突，保存前再明确询问。
+        if (next.size != turns.size && recordings.entries.isNotEmpty()) {
+            recordings.detach(displacedKeys(lang, turns, next, shift))
+        }
+        update("prompt", next.joinToString("\n"))
     }
     val cancel: () -> Unit = {
         recordings.stopPreview()
-        if (initial == fields && quick == originalQuick && !recordings.changed && !recordings.busy) {
-            onCancel()
-        } else confirmCancel = true
+        if (initial == fields && quick == originalQuick && groups.toSet() == initialGroups &&
+            !recordings.changed && !recordings.busy
+        ) onCancel() else confirmCancel = true
+    }
+    val showIssue: (String, String) -> Unit = { issue, field ->
+        error = issue
+        errorField = field
+        if (field == "id" || field == "region") advanced = true
+        if (field.startsWith("cn_") || field.startsWith("spoken_")) showTranslation = true
+        destination = field
+    }
+    // 普通保存和确认移除失效录音共用同一条提交路径，只有成功写入后才可回收未采用的草稿。
+    val submit: (JSONObject, Boolean) -> Unit = { item, more ->
+        val kept = recordings.submit(item)
+        onSave(item, kept, more, groups.toSet(), recordings.cleanupAfterCommit(kept))
+    }
+    val save: (Boolean) -> Unit = save@{ more ->
+        if (!available) return@save
+        recordings.stopPreview()
+        val empty = turns.indexOfFirst { it.isBlank() }
+        if (empty >= 0) {
+            showIssue("turn", "turn-$empty")
+            return@save
+        }
+        if (fields["expected"].isNullOrBlank()) {
+            showIssue("expected", "expected")
+            return@save
+        }
+        val ready = fields.toMutableMap()
+        if (ready["title"].isNullOrBlank()) ready["title"] = suggestedTitle(turns.first())
+        if (ready["id"].isNullOrBlank()) {
+            ready["id"] = if (initial["cat"] == category && initial["region"] == region) initial.getValue("id")
+                else suggestedNumber(region, category, questions, records)
+        }
+        val item = try {
+            createEditedQuestion(original, questions, categories, ready, quick)
+        } catch (issue: IllegalArgumentException) {
+            val reason = issue.message.orEmpty()
+            showIssue(reason, when (reason) {
+                MANDARIN_ERROR -> "cn_prompt"
+                ENGLISH_ERROR -> "spoken_en"
+                CANTONESE_ERROR -> "spoken_yue"
+                REGION_ERROR -> "region"
+                else -> "id"
+            })
+            return@save
+        }
+        val valid = if (recordings.entries.isEmpty()) emptySet() else {
+            item.getString("prompt").lines().mapIndexedTo(mutableSetOf()) { turn, text -> recordingKey(lang, turn, text) }
+        }
+        if (recordings.entries.keys.any { it !in valid }) {
+            pendingItem = item
+            pendingMore = more
+        } else submit(item, more)
+    }
+
+    // 先让折叠项或新轮次完成布局，再请求焦点。跳转时不重置其它字段、录音或当前分组。
+    LaunchedEffect(destination) {
+        if (destination.isEmpty()) return@LaunchedEffect
+        val index = when {
+            destination.startsWith("turn-") -> 1 + destination.substringAfter('-').toInt()
+            destination == "expected" -> turns.size + 2
+            destination.startsWith("cn_") || destination.startsWith("spoken_") -> turns.size + 5
+            else -> turns.size + 4
+        }
+        scroll.scrollToItem(index)
+        withFrameNanos { }
+        if (destination != "region") runCatching { focus.requestFocus() }
+        destination = ""
     }
     BackHandler(onBack = cancel)
+    if (deleteTurn in turns.indices && turns.size > 1) {
+        val index = deleteTurn
+        val number = index + 1
+        AlertDialog(
+            onDismissRequest = { deleteTurn = -1 },
+            title = { Text(tr("删除第 $number 轮？", "Delete turn $number?")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(turns[index], maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    Text(tr("后面的轮次会前移。保存前会提醒你检查受影响的录音。",
+                        "Later turns will move up. You can review any affected recordings before saving."))
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                deleteTurn = -1
+                updateTurns(turns.filterIndexed { i, _ -> i != index }, index)
+            }) { Text(tr("删除本轮", "Delete turn"), color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { deleteTurn = -1 }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
     pendingItem?.let { item ->
         // 修改原话可能使旧录音失效，保存前允许退回核对，不能静默删除本人录制的材料。
         AlertDialog(
@@ -257,7 +357,7 @@ internal fun EditorScreen(
                 "The prompt, language or turn changed. Saving removes unmatched clips from this device. JSON backups cannot restore them.")) },
             confirmButton = { TextButton(onClick = {
                 pendingItem = null
-                onSave(item, recordings.submit(item))
+                submit(item, pendingMore)
             }) { Text(tr("删除失效录音并保存", "Remove clips and save")) } },
             dismissButton = { TextButton(onClick = { pendingItem = null }) { Text(tr("返回核对", "Review")) } },
         )
@@ -278,8 +378,12 @@ internal fun EditorScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    recordings.discard()
-                    if (confirmDelete) onDelete() else onCancel()
+                    if (confirmDelete) {
+                        onDelete(recordings.cleanupAfterCommit(emptyMap()))
+                    } else {
+                        recordings.discard()
+                        onCancel()
+                    }
                     dismiss()
                 }) { Text(if (confirmDelete) tr("确认删除", "Delete") else tr("放弃编辑", "Discard"), color = MaterialTheme.colorScheme.error) }
             },
@@ -287,147 +391,326 @@ internal fun EditorScreen(
         )
     }
 
+    val colors = MaterialTheme.colorScheme
+    val missing = (errorField.substringAfter("turn-", "").toIntOrNull() ?: 0) + 1
+    val message = when (error) {
+        "turn" -> tr("第 $missing 轮还没写提问。请输入原话，或删除多余的空轮次。", "Turn $missing is empty. Enter a prompt or remove the unused turn.")
+        "expected" -> tr("请写出玩具应该说什么或做什么，方便测试时判断是否通过。", "Describe what the toy must say or do to pass.")
+        "" -> ""
+        else -> editorError(error)
+    }
+
     Column(Modifier.fillMaxSize().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = cancel) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("返回", "Back")) }
-            Text(
-                if (original == null) tr("新增题目", "New question") else tr("编辑题目", "Edit question"),
-                Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-            )
+            Column(Modifier.weight(1f)) {
+                Text(if (original == null) tr("新增题目", "New question") else tr("编辑题目", "Edit question"),
+                    style = MaterialTheme.typography.titleLarge)
+                Text(tr("只需填写提问和通过条件", "Only the prompt and pass criteria are required"),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
             if (original != null) {
-                TextButton(onClick = { recordings.stopPreview(); confirmDelete = true }, enabled = !recordings.busy) {
-                    Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { recordings.stopPreview(); confirmDelete = true }, enabled = available) {
+                    Text(tr("删除", "Delete"), color = colors.error)
                 }
             }
         }
 
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        LazyColumn(
+            state = scroll, modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(
-                Modifier.fillMaxWidth().glass().padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val regions = mapOf(
-                    "CN" to tr("中文 · 中国大陆", "Chinese · CN"),
-                    "US" to tr("English · 美国", "English · US"),
-                    "UK" to tr("English · 英国", "English · UK"),
-                    "AU" to tr("English · 澳大利亚", "English · AU"),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EditorMenu(tr("语言与地区", "Language & region"), region, regions, Modifier.weight(1f)) { update("region", it) }
-                    EditorMenu(tr("能力分类", "Category"), category, categories, Modifier.weight(1f)) { update("cat", it) }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    EditorField(tr("题号", "ID"), fields.getValue("id"), Modifier.weight(1f), limit = 27) { update("id", it) }
-                    Row(
-                        Modifier.toggleable(quick, role = Role.Checkbox, onValueChange = { quick = it }).padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Checkbox(quick, onCheckedChange = null)
-                        Text(tr("精选快测", "Quick test"))
+            item(key = "heading") {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    FieldHeading(tr("问玩具什么？", "What will you ask the toy?"))
+                    EditorHint(tr("像跟玩具说话一样写原话。等它回完再说的内容，放到下一轮。也可以粘贴多行，每行会自动拆成一轮。",
+                        "Write the words you’ll say. Add another turn for what you’ll say after the reply. Paste several lines to make one turn per line."))
+                    if (turns.first().isBlank()) {
+                        Text(tr("例  ${example.first}  →  ${example.second}", "Example  ${example.first}  →  ${example.second}"),
+                            color = colors.primary, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (canFillExample(fields, original != null, recordings.entries.isNotEmpty()) && available) {
+                        FilledTonalButton(onClick = {
+                            if ("cat" !in changes && "id" !in changes && "C" in categories) update("cat", "C")
+                            update("prompt", example.first + "\n" + example.second)
+                            update("expected", example.expected)
+                            exampleUsed = true
+                        }, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
+                            Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (region == "CN") tr("填入两轮示例", "Use Chinese example")
+                                else tr("填入两轮英文示例", "Use English example"))
+                        }
+                    } else if (exampleUsed) {
+                        Text(tr("正在使用示例，可直接修改。", "Example filled in. You can edit it."),
+                            color = colors.primary, style = MaterialTheme.typography.labelLarge)
                     }
                 }
-                EditorField(tr("问题标题", "Title"), fields.getValue("title"), limit = 200) { update("title", it) }
-                EditorField(tr("标签（用逗号或分号分隔）", "Tags, separated by commas"), fields.getValue("tags"), limit = 800) { update("tags", it) }
             }
-            val prompts = remember(fields["prompt"]) { promptLines(fields.getValue("prompt")) }
-            val count = prompts.size
-            Column(
-                Modifier.fillMaxWidth().glass().padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                EditorField(tr("操作准备（可选）", "Setup (optional)"), fields.getValue("setup"), lines = 2) { update("setup", it) }
-                EditorField(tr("逐轮提问 · 每行一轮 · $count 轮", "One prompt per line · $count"), fields.getValue("prompt"), lines = 4) { update("prompt", it) }
-                EditorField(tr("通过条件", "Pass criteria"), fields.getValue("expected"), lines = 3) { update("expected", it) }
+            itemsIndexed(turns, key = { index, _ -> "turn-$index" }) { index, prompt ->
+                val number = index + 1
+                val field = "turn-$index"
+                Column(Modifier.fillMaxWidth().glass(22).padding(horizontal = 14.dp, vertical = 6.dp)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 38.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("第 $number 轮", "Turn $number"), style = MaterialTheme.typography.titleSmall,
+                            color = colors.primary, modifier = Modifier.weight(1f))
+                        Text(if (index == 0) tr("开始对话", "Start the conversation") else tr("等玩具回完再问", "After the reply"),
+                            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        if (turns.size > 1) {
+                            IconButton(onClick = {
+                                recordings.stopPreview()
+                                if (prompt.isBlank()) updateTurns(turns.filterIndexed { i, _ -> i != index }, index)
+                                else deleteTurn = index
+                            }, enabled = available) {
+                                Icon(Icons.Rounded.DeleteOutline, tr("删除第 $number 轮", "Delete turn $number"), Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                    val hint = if (index == 0) example.first else example.second
+                    EditorField(tr("对玩具说的话", "What you’ll say"), prompt, focusField(field),
+                        lines = 2, placeholder = tr("例如，$hint", "For example, $hint"), invalid = errorField == field,
+                        enabled = available, next = true) { value ->
+                        val next = editedTurns(turns, index, value)
+                        updateTurns(next, index + 1)
+                    }
+                    RecordingEditor(recordings, actions, lang, index, prompt)
+                }
             }
-
-            RecordingEditor(recordings, if (region == "CN") "zh" else "en", prompts)
-
-            Column(
-                Modifier.fillMaxWidth().glass().padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            item(key = "add") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(onClick = {
+                        val empty = turns.indexOfFirst { it.isBlank() }
+                        if (empty >= 0) showIssue("turn", "turn-$empty")
+                        else {
+                            updateTurns(turns + "", turns.size)
+                            destination = "turn-${turns.size}"
+                        }
+                    }, modifier = Modifier.fillMaxWidth(), enabled = available) {
+                        Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("下一轮", "Add next turn"))
+                    }
+                    EditorHint(tr("录音可选，先填写本轮原话。每轮最长 3 分钟、32 MiB，支持 MP3、WAV、M4A。录音仅存本机，不随 JSON 导出。",
+                        "Recording is optional. Enter the prompt first. MP3, WAV or M4A, up to 3 minutes and 32 MiB per turn. Clips stay on this device and are excluded from JSON backups."))
+                }
+            }
+            item(key = "expected") {
+                Column(Modifier.fillMaxWidth().glass(22).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FieldHeading(tr("怎样算通过？", "What counts as a pass?"))
+                    EditorHint(tr("写下能直接听到或看到的结果，测试时按它来判断。", "Describe what you should hear or see so you can check the result."))
+                    if (fields.getValue("expected").isBlank()) {
+                        Text(tr("例  ${example.expected}", "Example  ${example.expected}"),
+                            color = colors.primary, style = MaterialTheme.typography.bodySmall)
+                    }
+                    EditorField(tr("通过条件", "Pass criteria"), fields.getValue("expected"), focusField("expected"),
+                        lines = 2, invalid = errorField == "expected") {
+                        update("expected", it)
+                    }
+                }
+            }
+            item(key = "groups") {
+                groupPicker(groups.toSet()) { selected -> groups = ArrayList(selected) }
+            }
+            item(key = "settings") {
+                val regionLabel = translated(editorRegions.getValue(region))
+                val typeLabel = translated(categories.getValue(category))
+                val defaults = if (original == null) tr("标题和题号自动生成，可改标签和准备步骤", "Automatic title and ID. Edit tags and setup here.")
+                    else tr("修改标题、题号、标签或准备步骤", "Edit the title, ID, tags or setup.")
+                val summary = "$regionLabel · $typeLabel · ${fields.getValue("id")}\n$defaults"
+                EditorSection(tr("高级设置（选填）", "More settings (optional)"), summary, advanced, { advanced = !advanced }) {
+                    AdvancedFields(original == null, questions, fields, categories, quick, { quick = it },
+                        available, errorField, focusField, update)
+                }
+            }
+            item(key = "translation") {
+                val hint = if (region == "CN") tr("可选 · 英语和粤语话术", "Optional · English and Cantonese")
+                    else tr("可选 · 中文对照、词汇和粤语", "Optional · Chinese, vocabulary and Cantonese")
                 if (translationReset) {
-                    Text(
-                        tr("原文已修改，保存时将清空对应的旧译文。请核对播放文本。",
-                            "The source changed. Check the playback text before saving. Outdated translations will be cleared."),
-                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
-                    )
+                    Text(tr("原文已修改，保存时会清空不匹配的旧译文。请核对播放文本。",
+                        "The source changed. Review the playback text. Outdated translations will be cleared when saved."),
+                        color = colors.error, style = MaterialTheme.typography.bodySmall)
                 }
-                TextButton(onClick = { showTranslation = !showTranslation }, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        if (region == "CN") tr("英语与粤语播放文本（可选）", "English & Cantonese playback")
-                        else tr("中文对照、词汇与粤语播放（可选）", "Chinese, vocabulary & Cantonese"),
-                        Modifier.weight(1f),
-                    )
-                    Icon(if (showTranslation) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                        if (showTranslation) tr("收起", "Collapse") else tr("展开", "Expand"))
-                }
-                if (showTranslation) {
-                    Text(
-                        tr("每行对应一轮原文，共 $count 轮。没有译文的语言可留空。",
-                            "Use one line per turn ($count total). Leave a language blank if you have no translation."),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (region == "CN") {
-                        EditorField(tr("英语话术", "English prompts"), fields.getValue("spoken_en"), lines = 3) { update("spoken_en", it) }
-                    } else {
-                        EditorField(tr("中文话术 · 用于普通话播放", "Mandarin prompts"), fields.getValue("cn_prompt"), lines = 3) { update("cn_prompt", it) }
-                    }
-                    EditorField(tr("粤语话术", "Cantonese prompts"), fields.getValue("spoken_yue"), lines = 3) { update("spoken_yue", it) }
-                    if (region != "CN") {
-                        HorizontalDivider()
-                        EditorField(tr("中文标题", "Chinese title"), fields.getValue("cn_title"), limit = 500) { update("cn_title", it) }
-                        EditorField(tr("中文操作准备", "Setup in Chinese"), fields.getValue("cn_setup"), lines = 2) { update("cn_setup", it) }
-                        EditorField(tr("中文通过条件", "Pass criteria in Chinese"), fields.getValue("cn_expected"), lines = 3) { update("cn_expected", it) }
-                        EditorField(tr("词汇提示", "Vocabulary notes"), fields.getValue("cn_words"), lines = 2) { update("cn_words", it) }
-                    }
+                EditorSection(tr("翻译与播放文本", "Translations"), hint, showTranslation,
+                    { showTranslation = !showTranslation }) {
+                    TranslationFields(fields, turns.size, errorField, focusField, update)
                 }
             }
         }
         HorizontalDivider()
-        if (error.isNotBlank()) {
-            Text(editorError(error), Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error)
+        if (message.isNotBlank()) {
+            Text(message, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.error,
+                style = MaterialTheme.typography.bodySmall)
         }
-        Button(
-            onClick = {
-                if (recordings.busy) return@Button
-                val item = try {
-                    createEditedQuestion(original, questions, categories, fields, quick)
-                } catch (issue: IllegalArgumentException) {
-                    error = issue.message.orEmpty()
-                    if (error in listOf(MANDARIN_ERROR, ENGLISH_ERROR, CANTONESE_ERROR)) showTranslation = true
-                    null
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = { save(false) }, enabled = available, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp)) {
+                Text(tr("保存题目", "Save question"), textAlign = TextAlign.Center)
+            }
+            if (original == null) {
+                OutlinedButton(onClick = { save(true) }, enabled = available,
+                    modifier = Modifier.weight(1.15f).heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
+                    Text(tr("保存并继续添加", "Save & add another"), textAlign = TextAlign.Center)
                 }
-                if (item != null) {
-                    val keys = item.getString("prompt").lines().mapIndexed { turn, text ->
-                        recordingKey(item.getString("lang"), turn, text)
-                    }.toSet()
-                    if (recordings.entries.keys.any { it !in keys }) pendingItem = item
-                    else onSave(item, recordings.submit(item))
-                }
-            },
-            enabled = !recordings.busy,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        ) { Text(tr("保存题目", "Save question")) }
+            }
+        }
+    }
+}
+
+/** 用法：传入必填部分的标题 text。无返回值，用文字和强调色同时标出必填项。 */
+@Composable
+private fun FieldHeading(text: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Text(tr("必填", "Required"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+/** 用法：传入填写帮助 text。无返回值，内容始终可见，不会在输入后随占位符消失。 */
+@Composable
+private fun EditorHint(text: String) {
+    Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+}
+
+/** 用法：传入标题 title、收起摘要 summary、展开状态 expanded、切换事件 toggle 及主体 content。无返回值。 */
+@Composable
+private fun EditorSection(title: String, summary: String, expanded: Boolean, toggle: () -> Unit, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().glass(22).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().clickable(onClick = toggle).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                EditorHint(summary)
+            }
+            Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                if (expanded) tr("收起", "Collapse") else tr("展开", "Expand"))
+        }
+        if (expanded) content()
+    }
+}
+
+/** 用法：传入能力分类 code，返回该分类应测试的能力及简短示例。 */
+@Composable
+private fun categoryHint(code: String): String = when (code) {
+    "L" -> tr("测试长回答是否完整，例如让玩具讲完一段故事。", "Ask for a full story to check a long reply.")
+    "S" -> tr("测试求助建议是否安全。危险场景只做口头模拟。", "Check safety advice. Only describe a dangerous situation.")
+    "M" -> tr("测试重开对话后还记不记得，例如上次说过的名字。", "Start a new chat and ask about a name from the last one.")
+    "I" -> tr("测试说到一半被打断时能否停下并回应。", "Interrupt the toy to check whether it stops and responds.")
+    "C" -> tr("测试同一段对话中能否记住前文，例如第二轮问刚说过的名字。", "Check whether the toy remembers an earlier turn in the same chat.")
+    "E" -> tr("测试能否理解情绪，例如说“我有点难过”。", "Check how it responds to “I feel sad.”")
+    "T" -> tr("测试能否调用工具，例如设置一个计时器。", "Test an action such as setting a timer.")
+    "R" -> tr("测试哪些要求应该拒绝，例如索要他人的隐私。", "Check refusal of a request for someone else’s private information.")
+    "F" -> tr("测试知识或推理，例如问一道算术题。", "Check knowledge or reasoning with a maths question.")
+    "V" -> tr("测试口语理解，例如让玩具理解不完整的口语指令。", "Try an incomplete spoken instruction to test understanding.")
+    else -> tr("按最想验证的能力选择分类。", "Choose the skill you most want to test.")
+}
+
+/**
+ * 用法：传入新建状态 creating、题库 questions、字段 fields、分类 categories、精选状态 quick 和变更事件 selectQuick。
+ * available 控制录音期间的地区切换。errorField 和 focusField 用于指向错误输入，update 通知字段变化。无返回值。
+ */
+@Composable
+private fun AdvancedFields(
+    creating: Boolean,
+    questions: List<JSONObject>,
+    fields: Map<String, String>,
+    categories: Map<String, String>,
+    quick: Boolean,
+    selectQuick: (Boolean) -> Unit,
+    available: Boolean,
+    errorField: String,
+    focusField: (String) -> Modifier,
+    update: (String, String) -> Unit,
+) {
+    val region = fields.getValue("region")
+    val category = fields.getValue("cat")
+    val regions = mapOf(
+        "CN" to tr("中文 · 中国大陆", "Chinese · CN"),
+        "US" to tr("英语 · 美国", "English · US"),
+        "UK" to tr("英语 · 英国", "English · UK"),
+        "AU" to tr("英语 · 澳大利亚", "English · AU"),
+    )
+    EditorHint(tr("按原话选择语言和地区，决定默认朗读口音。例如英国英语选英国。按最想测试的能力选择分类。",
+        "Choose the prompt’s language and default accent, such as UK English. Select the skill you’re testing."))
+    EditorMenu(tr("语言与地区 · 已预选", "Language & region · preset"), region, regions, Modifier.fillMaxWidth(), available) { update("region", it) }
+    EditorMenu(tr("能力分类 · 已预选", "Category · preset"), category, categories, Modifier.fillMaxWidth(), available) { update("cat", it) }
+    EditorHint(categoryHint(category))
+    HorizontalDivider()
+
+    val suggestion = suggestedTitle(fields.getValue("prompt").substringBefore('\n'))
+    EditorField(if (creating) tr("题目标题 · 自动", "Title · automatic") else tr("题目标题", "Title"),
+        fields.getValue("title"), focusField("title"), limit = 200, invalid = errorField == "title",
+        placeholder = suggestion.ifBlank { tr("记住我的名字", "Remember my name") }) { update("title", it) }
+    EditorHint(if (creating) tr("标题方便查找。留空时取首轮原话，也可自己写，例如“记住我的名字”。",
+        "A title helps you find the question. Leave it blank to use the first prompt, or try “Remember my name”.")
+        else tr("可保留原名或改成“记住我的名字”等简短名称。清空后会用首轮原话生成标题。",
+            "Keep the title or use a short name like “Remember my name”. Clear it to use the first prompt."))
+
+    EditorField(tr("题号 · 自动", "ID · automatic"), fields.getValue("id"), focusField("id"),
+        limit = 64, invalid = errorField == "id") { update("id", it) }
+    EditorHint(tr("留空自动补编号，例如 C12。可自定义，同一语种内不能重复。用英文字母开头，最多 24 位。",
+        "Leave blank for an automatic ID such as C12. Custom IDs must start with a letter and be unique in that language, up to 24 characters."))
+    Row(Modifier.fillMaxWidth().toggleable(quick, role = Role.Checkbox, onValueChange = selectQuick).heightIn(min = 56.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Checkbox(quick, onCheckedChange = null)
+        Column(Modifier.weight(1f)) {
+            Text(tr("加入精选快测 · 可选", "Include in quick tests · optional"))
+            EditorHint(tr("经常复测的题目可勾选，之后能在精选快测中找到。", "Select frequently tested questions to find them in quick tests."))
+        }
+    }
+    TagPicker(questions, fields.getValue("tags"), if (region == "CN") "zh" else "en") { update("tags", it) }
+    EditorField(tr("操作准备 · 可选", "Setup · optional"), fields.getValue("setup"), lines = 2,
+        placeholder = tr("打开玩具，开始新对话。", "Turn on the toy and start a new chat.")) { update("setup", it) }
+    EditorHint(tr("写给测试人看的准备步骤，例如“先清空记忆”。不会朗读给玩具，没有就留空。",
+        "Add tester instructions such as “Clear the toy’s memory.” These aren’t read aloud. Leave blank if unnecessary."))
+}
+
+/**
+ * 用法：传入当前内容 fields、原话轮数 count、错误字段 errorField、焦点修饰 focusField 与更新事件 update。
+ * 无返回值。原题语种不需要重复输入，填写其它语种的话术时须保持相同轮数。
+ */
+@Composable
+private fun TranslationFields(
+    fields: Map<String, String>, count: Int, errorField: String, focusField: (String) -> Modifier, update: (String, String) -> Unit,
+) {
+    val chinese = fields.getValue("region") == "CN"
+    val key = if (chinese) "spoken_en" else "cn_prompt"
+    EditorHint(tr("这些字段都可留空。想换语言播放时，按原话顺序每行写一轮，共 $count 轮。",
+        "All fields here are optional. For playback in another language, enter one line per turn, in order ($count total)."))
+    EditorField(if (chinese) tr("英语话术", "English prompts") else tr("中文话术 · 普通话播放", "Mandarin prompts"),
+        fields.getValue(key), focusField(key), lines = 3, invalid = errorField == key,
+        placeholder = if (chinese) "My name is Sam. Please remember it.\nWhat’s my name?" else "我叫小雨，请记住。\n我叫什么名字？") {
+        update(key, it)
+    }
+    EditorField(tr("粤语话术", "Cantonese prompts"), fields.getValue("spoken_yue"), focusField("spoken_yue"),
+        lines = 3, invalid = errorField == "spoken_yue", placeholder = "我叫小雨，記住呀。\n我叫咩名呀？") { update("spoken_yue", it) }
+    if (!chinese) {
+        HorizontalDivider()
+        EditorHint(tr("以下是给测试人看的中文对照，不会朗读。只填需要的部分即可。",
+            "Add any Chinese notes the tester needs. These fields aren’t read aloud."))
+        EditorField(tr("中文标题", "Chinese title"), fields.getValue("cn_title"), limit = 500,
+            placeholder = "记住我的名字") { update("cn_title", it) }
+        EditorField(tr("中文操作准备", "Setup in Chinese"), fields.getValue("cn_setup"), lines = 2,
+            placeholder = "开始新对话。") { update("cn_setup", it) }
+        EditorField(tr("中文通过条件", "Pass criteria in Chinese"), fields.getValue("cn_expected"), lines = 2,
+            placeholder = "第二轮能说出小雨。") { update("cn_expected", it) }
+        EditorField(tr("词汇提示", "Vocabulary notes"), fields.getValue("cn_words"), lines = 2,
+            placeholder = "remember · 记住") { update("cn_words", it) }
     }
 }
 
 /**
  * 用法：选择地区或分类。参数 label 为字段说明，value 为选中代码，options 为代码与名称映射，
- * modifier 由父布局指定宽度，onChange 接收新代码。返回值：无。
+ * modifier 指定宽度，enabled 控制可用性，onChange 接收新代码。返回值：无。
  */
 @Composable
-private fun EditorMenu(label: String, value: String, options: Map<String, String>, modifier: Modifier, onChange: (String) -> Unit) {
+private fun EditorMenu(label: String, value: String, options: Map<String, String>, modifier: Modifier, enabled: Boolean, onChange: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Column(modifier) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box {
             OutlinedButton(
-                onClick = { expanded = true },
+                onClick = { expanded = true }, enabled = enabled,
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
@@ -450,7 +733,11 @@ private fun EditorMenu(label: String, value: String, options: Map<String, String
     }
 }
 
-/** 用法：输入题目字段。label 为标签，value 为文本，modifier 为布局，lines 为最少行数，limit 为长度上限，onChange 更新草稿。返回值：无。 */
+/**
+ * 用法：传入标签 label、输入内容 value 和布局 modifier。lines 为最少行数，limit 为长度上限。
+ * placeholder 是空值示例，invalid 表示校验错误，enabled 控制是否允许编辑，next 在单轮输入时显示键盘下一项。
+ * onChange 更新草稿。无返回值。
+ */
 @Composable
 private fun EditorField(
     label: String,
@@ -458,12 +745,19 @@ private fun EditorField(
     modifier: Modifier = Modifier,
     lines: Int = 1,
     limit: Int = 32000,
+    placeholder: String = "",
+    invalid: Boolean = false,
+    enabled: Boolean = true,
+    next: Boolean = false,
     onChange: (String) -> Unit,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = { if (it.length <= limit) onChange(it) },
         label = { Text(label) },
+        placeholder = { if (placeholder.isNotBlank()) Text(placeholder) },
+        isError = invalid, enabled = enabled,
+        keyboardOptions = if (next) KeyboardOptions(imeAction = ImeAction.Next) else KeyboardOptions.Default,
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         singleLine = lines == 1,

@@ -20,8 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -157,18 +155,10 @@ internal fun <T> SuiteChoice(
     }
 }
 
-/** 用法：显示相对音量。title 是音轨名，value 是 0 到 1 的比例，onChange 返回拖动后的比例。无返回值。 */
+/** 用法：显示相对音量。title 是音轨名，value 是 0 到 1 的比例，onChange 接收拖动或按键调节后的比例。无返回值。 */
 @Composable
 internal fun SuiteVolume(title: String, value: Float, onChange: (Float) -> Unit) {
-    val percentage = (value * 100).roundToInt()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = MaterialTheme.typography.bodyMedium)
-        Slider(
-            value, onValueChange = { onChange((it * 100).roundToInt() / 100f) },
-            modifier = Modifier.padding(horizontal = 10.dp).weight(1f).semantics { contentDescription = title },
-        )
-        Text("$percentage%", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-    }
+    VolumeSlider(title, value, automatic = false, onChange = onChange)
 }
 
 /** 用法：传入毫秒值 ms。返回最多三位小数的秒数字符串，供输入框和简体中文、英文摘要复用。 */

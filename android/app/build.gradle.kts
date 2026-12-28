@@ -24,7 +24,7 @@ val generateQuestionBank by tasks.registering {
         check("saved" !in seed && data["r"] == emptyList<Any>() && data["env"] == emptyMap<String, Any>()) {
             "Only the original page without private test data may be packaged"
         }
-        check(data["version"] == 1 && data["library"] == 3 && questions.isNotEmpty()) {
+        check(data["version"] == 1 && data["library"] == 4 && questions.isNotEmpty()) {
             "Unsupported or empty question bank"
         }
         val ids = mutableSetOf<String>()
@@ -83,8 +83,8 @@ android {
         applicationId = "com.xdt.toytests"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

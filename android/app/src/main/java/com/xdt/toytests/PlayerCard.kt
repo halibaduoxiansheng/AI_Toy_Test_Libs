@@ -14,8 +14,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -222,23 +220,12 @@ private fun Selector(icon: ImageVector, text: String, modifier: Modifier, onClic
 }
 
 /**
- * 用法：传入标题 title、当前值 level、是否自动 auto、拖动回调 change 和松手回调 finish。
- * 无返回值。滑杆本身不缓存数值，百分比和混音器始终使用同一份状态。
+ * 用法：传入标题 title、当前值 level、是否自动 auto、实时混音回调 change 和结束回调 finish。
+ * 无返回值。拖动和加减键不单独缓存音量，百分比和混音器始终使用同一份状态。
  */
 @Composable
 private fun LiveVolume(title: String, level: Float, auto: Boolean, change: (Float) -> Unit, finish: () -> Unit) {
-    val accent = if (auto) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.width(if (LocalEnglish.current) 74.dp else 54.dp), style = MaterialTheme.typography.labelLarge)
-        Slider(
-            value = level, onValueChange = { change((it * 100).roundToInt() / 100f) }, onValueChangeFinished = finish,
-            modifier = Modifier.weight(1f).semantics { contentDescription = title },
-            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent,
-                inactiveTrackColor = accent.copy(.15f)),
-        )
-        Text(if (auto) tr("自动", "Auto") else "${(level * 100).roundToInt()}%", Modifier.width(46.dp),
-            textAlign = TextAlign.End, color = accent, style = MaterialTheme.typography.labelLarge)
-    }
+    VolumeSlider(title, level, auto, change, finish)
 }
 
 /**

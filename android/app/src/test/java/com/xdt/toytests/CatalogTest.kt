@@ -164,6 +164,19 @@ class CatalogTest {
         assertTrue(catalog.preview(deleted.root.toString()).questions.isEmpty())
     }
 
+    /** 用法：由 JUnit 调用。无参数，无返回值。模拟 library 3 旧库升级到 4：只补新增类别 N、Q、H，旧类别不补题也不复活已删题。 */
+    @Test
+    fun versionThreeOnlyReceivesNewCategories() {
+        val old = question("old", "Q01")
+        val newcat = question("newcat", "N01").put("cat", "N")
+        val catalog = catalog(old, newcat, question("added", "Q13"))
+        val deleted = catalog.initial.withQuestions(listOf(old))
+        deleted.root.put("library", 3)
+        val upgraded = catalog.preview(deleted.root.toString())
+        assertEquals(setOf("old", "newcat"), upgraded.byId.keys)
+        assertEquals(4, upgraded.root.optInt("library"))
+    }
+
     /** 用法：由 JUnit 调用。无参数，无返回值。拒绝异常语法、重复标识、错误译文或损坏记录，确保原库不变。 */
     @Test
     fun invalidFilesAreRejectedWithoutTouchingLiveData() {

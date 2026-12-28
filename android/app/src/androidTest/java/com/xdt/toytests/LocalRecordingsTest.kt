@@ -92,6 +92,21 @@ class LocalRecordingsTest {
         return store.open()
     }
 
+    /** 用法：传入无参的保存或删除操作 write。无返回值，强制私有录音索引写入失败并验证失败原因，随后允许重试。 */
+    private fun rejectIndexWrite(write: () -> Unit) {
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL(
+            "CREATE TRIGGER reject_index BEFORE INSERT ON parts WHEN NEW.slot='local_recordings' " +
+                "BEGIN SELECT RAISE(ABORT, 'Recording index rejected'); END",
+        )
+        val failure = try {
+            runCatching(write).exceptionOrNull()
+        } finally {
+            sql.execSQL("DROP TRIGGER reject_index")
+        }
+        assertTrue(generateSequence(failure) { it.cause }.any { it.message.orEmpty().contains("Recording index rejected") })
+    }
+
     /** 用法：由测试运行器无参执行。无返回值，验证题库先写、索引后写失败时两者同时回滚且旧文件仍可读。 */
     @Test
     fun failedIndexWriteRollsBackQuestionAndKeepsOldClip() {
@@ -106,17 +121,7 @@ class LocalRecordingsTest {
         val edited = JSONObject(question.toString()).put("title", "$title *")
         val next = bank.withQuestions(listOf(edited))
         val revised = mapOf(key to replacement.name)
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL(
-            "CREATE TRIGGER reject_index BEFORE INSERT ON parts WHEN NEW.slot='local_recordings' " +
-                "BEGIN SELECT RAISE(ABORT, 'Recording index rejected'); END",
-        )
-        val failure = try {
-            runCatching { save(next, revised) }.exceptionOrNull()
-        } finally {
-            sql.execSQL("DROP TRIGGER reject_index")
-        }
-        assertTrue(generateSequence(failure) { it.cause }.any { it.message.orEmpty().contains("Recording index rejected") })
+        rejectIndexWrite { save(next, revised) }
         assertEquals(prior, audio.entries(uid))
         assertEquals("original", old.readText())
         assertEquals(title, reopen().questions.single().getString("title"))
@@ -128,6 +133,85 @@ class LocalRecordingsTest {
         assertEquals("$title *", reopen().questions.single().getString("title"))
         assertEquals(revised, audio.entries(uid))
         assertEquals("replacement", replacement.readText())
+    }
+
+    /** 用法：由测试运行器无参执行。无返回值，验证改写原话后保存失败可恢复全部重录，成功重试只清理失效草稿。 */
+    @Test
+    fun failedEditorSaveKeepsBothValidAndUnmatchedDraftsUntilRetry() {
+        val old = clip("saved")
+        val prior = mapOf(key to old.name)
+        save(bank, prior)
+        val first = clip("draft-first")
+        val second = clip("draft-second")
+        val later = recordingKey("zh", 1, prompt)
+        val edited = JSONObject(question.toString()).put("prompt", "另一句原话\n$prompt")
+        val next = bank.withQuestions(listOf(edited))
+        val scope = CoroutineScope(Dispatchers.Main)
+        try {
+            val drafts = RecordingDrafts(app, scope, audio, prior, mutableStateOf(prior))
+            drafts.replace(key, first.name)
+            drafts.replace(later, second.name)
+            val retained = drafts.submit(edited)
+            assertEquals(mapOf(later to second.name), retained)
+            val cleanup = drafts.cleanupAfterCommit(retained)
+            rejectIndexWrite {
+                save(next, retained)
+                cleanup()
+            }
+            assertEquals(prior, audio.entries(uid))
+            assertEquals("saved", old.readText())
+            assertEquals("draft-first", first.readText())
+            assertEquals("draft-second", second.readText())
+            assertEquals(mapOf(key to first.name, later to second.name), drafts.submit(question))
+
+            val retry = drafts.submit(edited)
+            val afterRetry = drafts.cleanupAfterCommit(retry)
+            save(next, retry)
+            assertTrue(first.exists())
+            afterRetry()
+            assertFalse(first.exists())
+            assertFalse(old.exists())
+            reopen()
+            assertEquals(retained, audio.entries(uid))
+            assertEquals("draft-second", second.readText())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** 用法：由测试运行器无参执行。无返回值，验证删题失败保留重录，重试成功后分别清理原文件及未提交的重录。 */
+    @Test
+    fun failedEditorDeleteKeepsRetakeUntilRetry() {
+        val old = clip("saved")
+        val prior = mapOf(key to old.name)
+        save(bank, prior)
+        val retake = clip("retake")
+        val removed = bank.withQuestions(emptyList())
+        val scope = CoroutineScope(Dispatchers.Main)
+        try {
+            val drafts = RecordingDrafts(app, scope, audio, prior, mutableStateOf(prior))
+            drafts.replace(key, retake.name)
+            val cleanup = drafts.cleanupAfterCommit(emptyMap())
+            rejectIndexWrite {
+                save(removed, emptyMap())
+                cleanup()
+            }
+            assertEquals(uid, reopen().questions.single().getString("uid"))
+            assertEquals(prior, audio.entries(uid))
+            assertEquals("saved", old.readText())
+            assertEquals(mapOf(key to retake.name), drafts.submit(question))
+            assertEquals("retake", retake.readText())
+
+            val afterRetry = drafts.cleanupAfterCommit(emptyMap())
+            save(removed, emptyMap())
+            assertFalse(old.exists())
+            assertTrue(retake.exists())
+            afterRetry()
+            assertFalse(retake.exists())
+            assertTrue(reopen().questions.isEmpty())
+        } finally {
+            scope.cancel()
+        }
     }
 
     /** 用法：传入记录或备份正文 text 与私有录音 file，无返回值。检查相对文件名、路径、私有键及索引。 */

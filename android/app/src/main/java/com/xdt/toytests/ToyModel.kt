@@ -46,6 +46,12 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         private set
     var editing by mutableStateOf(false)
         private set
+    var editorSession by mutableIntStateOf(0)
+        private set
+    var editorRegion by mutableStateOf("CN")
+        private set
+    var editorGroups by mutableStateOf<Set<String>>(emptySet())
+        private set
     var generation by mutableIntStateOf(0)
         private set
 
@@ -247,9 +253,48 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         active = null
     }
 
-    /** 用法：传入 value 切换题目编辑界面。无返回值，未选题时表示新增。 */
+    /** 用法：传入现有题目编辑开关 value。无返回值，打开编辑时按永久标识还原题目所属分组。 */
     fun edit(value: Boolean) {
+        if (value) {
+            val current = bank ?: return
+            val uid = active ?: return
+            editorGroups = current.memberships(uid)
+            editorRegion = current.byId[uid]?.optString("region") ?: "CN"
+            editorSession++
+        }
         editing = value
+    }
+
+    /** 用法：用当前筛选语言地区 region 和默认所属分组 groups 开始写新题。无返回值，下一题使用全新录音和表单状态。 */
+    fun newQuestion(region: String, groups: Set<String>) {
+        if (active != null) return
+        editorRegion = region
+        editorGroups = groups
+        editorSession++
+        editing = true
+    }
+
+    /** 用法：确认保存分组 group，成功后执行 done 完成导航或选中。无返回值，失败时保留原题库与编辑状态。 */
+    fun saveGroup(group: QuestionGroup, done: () -> Unit = {}) {
+        val current = bank ?: return
+        execute("题库分组未保存，请检查名称和剩余空间", {
+            current.putGroup(group).also { store.write(it) }
+        }) {
+            bank = it
+            done()
+        }
+    }
+
+    /** 用法：用户确认删除后传入分组 id 和完成回调 done。无返回值，只删除分组，不修改题目和录音索引。 */
+    fun deleteGroup(id: String, done: () -> Unit) {
+        val current = bank ?: return
+        execute("题库分组未能删除，原数据已保留", {
+            current.removeGroup(id).also { store.write(it) }
+        }) {
+            bank = it
+            done()
+            notice = "已删除题库分组，原题和记录均已保留"
+        }
     }
 
     /** 用法：传入人工填写的 record 以及是否前进 advance。无返回值，正式记录和断点进度一同提交。 */
@@ -282,8 +327,14 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 用法：传入保存的题目 item，确认删除时传 null，recordings 是当前有效的本机录音映射。无返回值。历史记录不参与删除。 */
-    fun saveQuestion(item: JSONObject?, recordings: Map<String, String> = emptyMap()) {
+    /**
+     * 用法：传入题目 item，确认删除时传空；recordings 为本机录音索引，again 表示保存后继续添加，groups 为所属题库。
+     * 无返回值。题目、分组、录音索引一次提交。成功后才在后台调用 afterCommit 清理失效录音，继续添加时保留已选的地区及题库。
+     */
+    fun saveQuestion(
+        item: JSONObject?, recordings: Map<String, String> = emptyMap(), again: Boolean = false, groups: Set<String> = emptySet(),
+        afterCommit: () -> Unit = {},
+    ) {
         val current = bank ?: return
         val id = active
         execute("题目保存失败，请检查题目内容和可用空间。", {
@@ -292,17 +343,29 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
             else if (item == null) list.removeAll { it.getString("uid") == id }
             else list[list.indexOfFirst { it.getString("uid") == id }] = item
             val uid = item?.getString("uid") ?: requireNotNull(id)
-            val updated = current.withQuestions(list)
+            val edited = current.withQuestions(list)
+            val updated = if (item == null) edited else edited.withMemberships(uid, groups)
             LocalRecordings(getApplication()).update(uid, recordings) { index ->
                 store.write(updated, recordings = index)
             }
+            afterCommit()
             updated
         }) {
             bank = it
-            editing = false
-            if (item == null) leave()
-            else if (id == null) open(it.byId.keys.toList(), item.getString("uid"))
-            notice = if (item == null) "已删除题目，历史记录已保留" else "题目已保存"
+            when {
+                item == null -> {
+                    leave()
+                    notice = "已删除题目，历史记录已保留"
+                }
+                again && id == null -> {
+                    newQuestion(item.getString("region"), groups)
+                    notice = "题目已保存，可以继续添加"
+                }
+                else -> {
+                    editing = false
+                    notice = "题目已保存"
+                }
+            }
         }
     }
 

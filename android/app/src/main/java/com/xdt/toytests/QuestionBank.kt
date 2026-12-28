@@ -14,6 +14,9 @@ internal fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObj
 /** 用法：根据网页 lang 与 id 检测题号冲突。参数 q 为一题，返回带语种前缀的内部题号。 */
 private fun codeOf(q: JSONObject) = q.getString("lang") + "-" + q.getString("id")
 
+/** library 4 新增的能力类别代码：噪声与多人对话、澄清与追问、人设与一致性。升级旧库时整类补入。 */
+private val NEW_CATEGORIES = setOf("N", "Q", "H")
+
 /** 用法：传入题目 q 和占用集合 used。返回已登记的题目，冲突时仅为内置题复制并顺延编号。 */
 private fun reserveCode(q: JSONObject, used: MutableSet<String>): JSONObject {
     if (used.add(codeOf(q))) return q
@@ -37,8 +40,21 @@ internal class QuestionBank(val root: JSONObject) {
     val environment = root.getJSONObject("env")
     val byId = questions.associateBy { it.getString("uid") }
 
-    /** 用法：将增删改后的完整题目列表 items 写入副本。返回新库，所有历史记录均保留。 */
-    fun withQuestions(items: List<JSONObject>) = QuestionBank(root.copyFields().put("q", JSONArray(items)))
+    val groups = readQuestionGroups(root, byId.keys)
+
+    /** 用法：传入最新完整分组列表 items。返回包含分组信息的副本，保留题目、记录和网页扩展字段。 */
+    fun withGroups(items: List<QuestionGroup>): QuestionBank =
+        QuestionBank(root.copyFields().put("groups", JSONArray(items.map { it.toJson() })))
+
+    /** 用法：将增删改后的完整题目列表 items 写入副本。返回新库，删除题目或升级移除内置题时同步移除关联。 */
+    fun withQuestions(items: List<JSONObject>): QuestionBank {
+        val data = root.copyFields().put("q", JSONArray(items))
+        if (groups.isNotEmpty()) {
+            val valid = items.mapTo(hashSetOf()) { it.getString("uid") }
+            data.put("groups", JSONArray(groups.map { group -> group.copy(ids = group.ids.filter { it in valid }).toJson() }))
+        }
+        return QuestionBank(data)
+    }
 
     /** 用法：传入表单新建的 record。按永久标识分配复测次数，返回追加快照并更新最近环境的新库。 */
     fun append(record: JSONObject): QuestionBank {
@@ -84,7 +100,7 @@ internal class Catalog(private val seed: JSONObject) {
     /** 用法：读文件及写库前传入 bank。返回校验通过的整库；拒绝重复标识、缺项和未知格式。 */
     fun validate(bank: QuestionBank): QuestionBank {
         val data = bank.root
-        require(data.opt("version") == 1 && (!data.has("library") || data.opt("library") in listOf(1, 2, 3)))
+        require(data.opt("version") == 1 && (!data.has("library") || data.opt("library") in listOf(1, 2, 3, 4)))
         require(bank.environment.keys().asSequence().all { bank.environment.get(it) is String })
         val ids = mutableSetOf<String>()
         val codes = mutableSetOf<String>()
@@ -117,14 +133,14 @@ internal class Catalog(private val seed: JSONObject) {
             require(JsonParser.parseReader(reader).isJsonObject && reader.peek() == JsonToken.END_DOCUMENT)
         }
         val bank = validate(QuestionBank(JSONObject(raw)))
-        if (bank.root.optInt("library") == 3) return bank
+        val version = bank.root.optInt("library")
+        if (version >= 4) return bank
 
         // 旧库与网页保持同一升级顺序。只替换未被手改的早期英文题，不能重新补回旧库主动删掉的题。
         val items = bank.questions.toMutableList()
         val known = bank.byId.keys.toMutableSet()
         val occupied = (items + bank.records.map { it.getJSONObject("q") }).mapTo(mutableSetOf(), ::codeOf)
-        val fromFirst = bank.root.optInt("library") != 2
-        if (fromFirst) {
+        if (version < 2) {
             for (q in items) {
                 val id = q.getString("uid")
                 val before = seed.optJSONObject("legacy")?.optJSONObject(id) ?: continue
@@ -135,12 +151,19 @@ internal class Catalog(private val seed: JSONObject) {
             }
         }
         for (q in initial.questions) {
-            val number = q.getString("id").drop(1).toIntOrNull() ?: continue
-            if (number < (if (fromFirst) 6 else 11) || !known.add(q.getString("uid"))) continue
+            val number = q.getString("id").drop(1).toIntOrNull()
+            // 按库版本决定补哪些题：旧库补旧版新增编号，library 3 只补本版新增的 N、Q、H 三个类别。
+            val eligible = when {
+                q.getString("cat") in NEW_CATEGORIES -> true
+                version < 2 -> number != null && number >= 6
+                version == 2 -> number != null && number >= 11
+                else -> false
+            }
+            if (!eligible || !known.add(q.getString("uid"))) continue
             val last = items.indexOfLast { it.opt("lang") == q.opt("lang") && it.opt("cat") == q.opt("cat") }
             items.add(if (last < 0) items.size else last + 1, reserveCode(q, occupied))
         }
-        bank.root.put("library", 3)
+        bank.root.put("library", 4)
         return validate(bank.withQuestions(items))
     }
 
