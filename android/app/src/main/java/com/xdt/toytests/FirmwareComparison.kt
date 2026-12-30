@@ -80,7 +80,7 @@ private fun ComparisonChoice(
 
 /** 用法：传入指标名称 title、A/B 显示值 left/right、变化量 difference 与是否为表头 heading。返回 Unit。 */
 @Composable
-private fun ComparisonLine(title: String, left: String, right: String, difference: String, heading: Boolean = false) {
+internal fun ComparisonLine(title: String, left: String, right: String, difference: String, heading: Boolean = false) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -103,7 +103,7 @@ private fun ComparisonLine(title: String, left: String, right: String, differenc
 
 /** 用法：在每组明细中传入侧别 label、原始快照 record 和打开详情的回调 open。返回 Unit。 */
 @Composable
-private fun SnapshotLink(label: String, record: JSONObject, open: (JSONObject) -> Unit) {
+internal fun SnapshotLink(label: String, record: JSONObject, open: (JSONObject) -> Unit) {
     val env = record.getJSONObject("env")
     val versions = listOf(env.optString("batch"), env.optString("firmware"))
         .filter(String::isNotBlank).joinToString(" · ")
@@ -123,7 +123,7 @@ private fun SnapshotLink(label: String, record: JSONObject, open: (JSONObject) -
 
 /** 用法：传入分类 status。返回双语结果名，条件不一致的记录分别显示，避免误读成配对结果。 */
 @Composable
-private fun changeLabel(status: ComparisonStatus) = when (status) {
+internal fun changeLabel(status: ComparisonStatus) = when (status) {
     ComparisonStatus.REGRESSION -> tr("新增问题 / 退步", "Regressions")
     ComparisonStatus.IMPROVED -> tr("改善 / 修复", "Improvements")
     ComparisonStatus.STILL_FAILING -> tr("持续未通过", "Still not passing")
@@ -210,10 +210,7 @@ private fun ComparisonRow(entry: ComparisonEntry, available: Boolean, open: (JSO
             )
         }
         Text(question.optString("title"), fontWeight = FontWeight.SemiBold)
-        record.optJSONObject("playback")?.let { playback ->
-            val description = playbackProfile(playback)
-            if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
+        PlaybackConditions(record)
         entry.a?.let { SnapshotLink("A", it, open) }
         entry.b?.let { SnapshotLink("B", it, open) }
         if (!available) Text(tr("原题已删除，仅可查看历史。", "Question removed. View history only."),
@@ -223,10 +220,10 @@ private fun ComparisonRow(entry: ComparisonEntry, available: Boolean, open: (JSO
 
 /**
  * 用法：传入整库 bank、返回回调 onBack 与生成退步题复测清单的回调 onRetest。
- * 返回 Unit。所有统计均只读历史快照。复测只传递仍在当前题库中的永久标识，不复制旧判定。
+ * 返回 Unit。所有统计均只读历史快照。复测传递仍有原题的历史记录以还原条件，不复制旧判定。
  */
 @Composable
-internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest: (List<String>) -> Unit) {
+internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest: (List<JSONObject>) -> Unit) {
     BackHandler(onBack = onBack)
     val firmware = remember(bank) { comparisonOptions(bank.records, "firmware") }
     val batches = remember(bank) { comparisonOptions(bank.records, "batch") }
@@ -235,11 +232,12 @@ internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest
     val values = remember(options) { options.keys.toList() }
     var a by rememberSaveable(field) { mutableStateOf(values.getOrNull(1).orEmpty()) }
     var b by rememberSaveable(field) { mutableStateOf(values.firstOrNull().orEmpty()) }
-    var filter by rememberSaveable(field, a, b) { mutableStateOf("") }
+    var stable by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable(field, a, b, stable) { mutableStateOf("") }
     var detail by rememberSaveable { mutableStateOf<String?>(null) }
     // 更新整库、交换组别时不复用上一组报告。大批次的逐轮配对和统计放到后台，避免阻塞下拉选择。
     val ready = a != b && a in options && b in options
-    val report = if (!ready) null else key(bank, field, a, b) {
+    val report = if (!ready || stable) null else key(bank, field, a, b) {
         val dimension = field
         val baseline = a
         val candidate = b
@@ -247,12 +245,27 @@ internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest
             value = withContext(Dispatchers.Default) { compareFirmware(bank, dimension, baseline, candidate) }
         }.value
     }
-    val counts = remember(report) { report?.entries?.groupingBy { it.status }?.eachCount().orEmpty() }
+    val stability = if (!ready || !stable) null else key(bank, field, a, b) {
+        val dimension = field
+        val baseline = a
+        val candidate = b
+        produceState<StabilityReport?>(null) {
+            value = withContext(Dispatchers.Default) { compareStability(bank, dimension, baseline, candidate) }
+        }.value
+    }
+    val counts = remember(report, stability) {
+        stability?.entries?.groupingBy { it.status }?.eachCount()
+            ?: report?.entries?.groupingBy { it.status }?.eachCount().orEmpty()
+    }
     // 复测成功后，原来选择的分类可能已经没有条目。这时恢复全部，避免误以为记录被清空。
     val activeFilter = counts.keys.firstOrNull { it.name == filter }
     val visible = remember(report, activeFilter) {
         report?.entries.orEmpty().filter { activeFilter == null || it.status == activeFilter }
     }
+    val visibleStability = remember(stability, activeFilter) {
+        stability?.entries.orEmpty().filter { activeFilter == null || it.status == activeFilter }
+    }
+    val retest = stability?.retest ?: report?.regressionRecords.orEmpty()
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(end = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -292,38 +305,46 @@ internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest
                             tr("按最近保存顺序列出，请核对 A、B 方向。", "Listed by most recent save. Check the baseline before comparing."),
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(!stable, onClick = { stable = false }, label = { Text(tr("最近结果", "Latest")) })
+                            FilterChip(stable, onClick = { stable = true }, label = { Text(tr("稳定性对比", "Stability")) })
+                        }
                     }
                 }
             }
-            if (ready && report == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            if (report != null) {
-                item { ComparisonSummary(report) }
-                if (report.entries.isNotEmpty()) {
-                    item {
-                        Column {
-                            Text(tr("点击 A 或 B 查看实测快照", "Tap A or B for the saved result"),
-                                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(activeFilter == null, onClick = { filter = "" }, label = { Text(tr("全部", "All")) })
-                                for ((status, count) in counts) {
-                                    FilterChip(activeFilter == status, onClick = { filter = status.name },
-                                        label = { Text("${changeLabel(status)} · $count") })
-                                }
+            if (ready && report == null && stability == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (report != null) item { ComparisonSummary(report) }
+            if (stability != null) item { StabilitySummary(stability) }
+            if (counts.isNotEmpty()) {
+                item {
+                    Column {
+                        Text(if (stable) tr("点击 A 或 B 查看各次实测", "Tap A or B for all runs")
+                            else tr("点击 A 或 B 查看实测快照", "Tap A or B for the saved result"),
+                            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(activeFilter == null, onClick = { filter = "" }, label = { Text(tr("全部", "All")) })
+                            for ((status, count) in counts) {
+                                FilterChip(activeFilter == status, onClick = { filter = status.name },
+                                    label = { Text((if (stable) stabilityLabel(status) else changeLabel(status)) + " · $count") })
                             }
                         }
                     }
-                    items(visible) { row ->
-                        ComparisonRow(row, row.uid in bank.byId) { detail = it.getString("key") }
-                    }
+                }
+                items(visible) { row ->
+                    ComparisonRow(row, row.uid in bank.byId) { detail = it.getString("key") }
+                }
+                items(visibleStability) { row ->
+                    StabilityRow(row, row.runs.uid in bank.byId, open = { detail = it.getString("key") },
+                        retest = { onRetest(listOf(it)) })
                 }
             }
         }
-        if (report != null && report.retest.isNotEmpty()) {
+        if (retest.isNotEmpty()) {
             Button(
-                onClick = { onRetest(report.retest) },
+                onClick = { onRetest(retest) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                Text(tr("复测退步题 · ${report.retest.size} 题", "Retest ${report.retest.size} regressed questions"))
+                Text(tr("按原条件复测退步项 · ${retest.size} 项", "Retest ${retest.size} regressed setups"))
             }
         }
     }
@@ -333,7 +354,7 @@ internal fun FirmwareComparison(bank: QuestionBank, onBack: () -> Unit, onRetest
             val uid = record.getJSONObject("q").getString("uid")
             RecordDetails(record, emptyMap(), uid in bank.byId, onClose = { detail = null }) {
                 detail = null
-                onRetest(listOf(uid))
+                onRetest(listOf(record))
             }
         }
     }

@@ -89,6 +89,8 @@ internal class Catalog(private val seed: JSONObject) {
             (q.opt("lang") == "en" && q.opt("region") in listOf("US", "UK", "AU")))
         val tags = q.getJSONArray("tags")
         require((0 until tags.length()).all { tags.get(it) is String })
+        // 中文题往往没有 cn，必须在提前返回前检查节点；历史快照同样遵循当时的轮数。
+        operationsOf(q)
         if (!q.has("cn")) return
         val cn = q.getJSONObject("cn")
         require((fields + "words").all { !cn.has(it) || cn.get(it) is String })
@@ -123,6 +125,21 @@ internal class Catalog(private val seed: JSONObject) {
     }
 
     /**
+     * 用法：导入旧文件时传入已校验的候选库 bank。返回只为原样内置题补齐人工操作的新库。
+     * 空数组表示用户已明确移除所有节点；改题、删题、自建题和历史记录均保留原样。
+     * 仍用 library 4，避免旧端因为无法识别新库版本而拒绝整个 JSON。
+     */
+    private fun restoreBuiltinOperations(bank: QuestionBank): QuestionBank {
+        val items = bank.questions.map { local ->
+            val fresh = initial.byId[local.getString("uid")]
+            if (local.has("operations") || fresh == null || !fresh.has("operations")) return@map local
+            val before = JsonParser.parseString(fresh.toString()).asJsonObject.apply { remove("operations") }
+            if (before == JsonParser.parseString(local.toString())) JSONObject(fresh.toString()) else local
+        }
+        return if (items.indices.none { items[it] !== bank.questions[it] }) bank else bank.withQuestions(items)
+    }
+
+    /**
      * 用法：选择外部文件后传入 UTF-8 文本 text。返回待确认的独立数据集，不写数据库。
      * 安卓原生 JSON 解析允许注释和尾随内容，先严格检查语法，确保导出后网页也能读取。
      */
@@ -134,7 +151,7 @@ internal class Catalog(private val seed: JSONObject) {
         }
         val bank = validate(QuestionBank(JSONObject(raw)))
         val version = bank.root.optInt("library")
-        if (version >= 4) return bank
+        if (version >= 4) return restoreBuiltinOperations(bank)
 
         // 旧库与网页保持同一升级顺序。只替换未被手改的早期英文题，不能重新补回旧库主动删掉的题。
         val items = bank.questions.toMutableList()
@@ -164,7 +181,7 @@ internal class Catalog(private val seed: JSONObject) {
             items.add(if (last < 0) items.size else last + 1, reserveCode(q, occupied))
         }
         bank.root.put("library", 4)
-        return validate(bank.withQuestions(items))
+        return restoreBuiltinOperations(validate(bank.withQuestions(items)))
     }
 
     /** 用法：首次安装或整库替换时调用，无参数。返回当前原题和实际编号，独立保存，不进入网页备份。 */

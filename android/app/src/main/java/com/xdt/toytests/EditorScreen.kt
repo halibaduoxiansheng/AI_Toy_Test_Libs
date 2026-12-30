@@ -20,6 +20,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,6 +41,8 @@ private const val CONTENT_ERROR = "请填写标题、逐轮提问和通过条件
 private const val MANDARIN_ERROR = "中文话术需与英文逐轮对应，请核对轮数或留空。"
 private const val ENGLISH_ERROR = "英文话术需与中文逐轮对应，请核对轮数或留空。"
 private const val CANTONESE_ERROR = "粤语话术需与原文逐轮对应，请核对轮数或留空。"
+private const val OPERATION_ERROR = "请检查人工操作的说明、轮次和触发位置。"
+private const val OPERATION_REVIEW = "原话或语种已变化，请在高级设置中核对人工操作。"
 
 /** 用法：编辑页展示保存失败原因。参数 issue 为校验返回的错误标识，返回当前界面语言的提示。 */
 @Composable
@@ -51,6 +54,8 @@ private fun editorError(issue: String): String = when (issue) {
     MANDARIN_ERROR -> tr(issue, "Enter one Chinese line per English turn, or leave it blank.")
     ENGLISH_ERROR -> tr(issue, "Enter one English line per Chinese turn, or leave it blank.")
     CANTONESE_ERROR -> tr(issue, "Enter one Cantonese line per turn, or leave it blank.")
+    OPERATION_ERROR -> tr(issue, "Check each manual step, its turn and its trigger.")
+    OPERATION_REVIEW -> tr(issue, "The prompts or language changed. Review manual steps in More settings.")
     else -> tr("请检查题目内容。", "Check the question details.")
 }
 
@@ -75,7 +80,7 @@ private fun suggestedNumber(region: String, category: String, questions: List<JS
 /**
  * 用法：点击保存时生成与网页相容的题目。original 为原题或新建时的空值，questions 用于同语言查重，
  * categories 是合法分类，fields 包含表单内容（中文对照以 cn_ 开头，其他播放文本以 spoken_ 开头），
- * quick 表示是否加入快测。英文题的普通话沿用 cn.prompt，避免两份中文内容不一致。
+ * quick 表示是否加入快测。英文题的普通话沿用 cn.prompt，避免两份中文内容不一致。operations 为可选节点草稿。
  * 返回值：校验通过的新题对象。编辑保留原标识，不修改历史快照；填写错误抛出可展示的参数异常。
  */
 internal fun createEditedQuestion(
@@ -105,6 +110,16 @@ internal fun createEditedQuestion(
     item.put("tags", JSONArray(tags)).put("quick", quick)
     for (key in mainFields) {
         item.put(key, if (key == "prompt") turns.joinToString("\n") else fields[key].orEmpty().trim())
+    }
+
+    // 草稿独立于朗读文本。保留用户清空后的空数组，防止下次导入又自动加入已删除的内置节点。
+    val operations = fields["operations"] ?: original?.optJSONArray("operations")?.toString()
+    if (operations != null) {
+        val steps = runCatching { readOperations(JSONArray(operations)) }.getOrNull()
+        require(steps != null) { OPERATION_ERROR }
+        val aligned = steps.map { it.aligned(turns.size).copy(text = it.text.trim()) }
+        require(validOperations(aligned, turns.size)) { OPERATION_ERROR }
+        item.put("operations", JSONArray(aligned.map { it.toJson() }))
     }
 
     // 中文题不保留英文题的对照字段。仍使用旧机器译文时，继续携带原来的机器翻译标记。
@@ -175,6 +190,7 @@ internal fun EditorScreen(
             put("cat", category)
             put("id", original?.getString("id") ?: suggestedNumber(region, category, questions, records))
             put("tags", (0 until tags.length()).joinToString("，") { tags.getString(it) })
+            original?.optJSONArray("operations")?.let { put("operations", it.toString()) }
             for (key in mainFields) put(key, original?.optString(key).orEmpty())
             put("prompt", promptLines(original?.optString("prompt").orEmpty()).joinToString("\n"))
             for (key in translationFields) put("cn_$key", original?.optJSONObject("cn")?.optString(key).orEmpty())
@@ -189,6 +205,7 @@ internal fun EditorScreen(
     var error by rememberSaveable { mutableStateOf("") }
     var errorField by rememberSaveable { mutableStateOf("") }
     var advanced by rememberSaveable { mutableStateOf(false) }
+    var stepsChecked by rememberSaveable { mutableStateOf(false) }
     var showTranslation by rememberSaveable { mutableStateOf(false) }
     var exampleUsed by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
@@ -231,6 +248,11 @@ internal fun EditorScreen(
     val example = editorExample(region)
     // 编辑时保留空白卡片和原始空格，避免输入途中轮次提前合并，改变后续录音的索引。
     val turns = remember(fields["prompt"]) { fields.getValue("prompt").lines() }
+    val steps = remember(fields["operations"]) {
+        fields["operations"]?.let { readOperations(JSONArray(it)) }.orEmpty()
+    }
+    val reviewSteps = steps.isNotEmpty() && !initial["operations"].isNullOrEmpty() &&
+        (region != initial["region"] || promptLines(fields.getValue("prompt")) != promptLines(initial.getValue("prompt")))
     val actions = rememberRecordingActions(recordings, lang, turns)
     val available = !recordings.busy && !actions.waiting
     val update: (String, String) -> Unit = { key, value ->
@@ -238,6 +260,7 @@ internal fun EditorScreen(
         errorField = ""
         if (key == "prompt" || key == "expected") exampleUsed = false
         if (key == "prompt" || key == "region") {
+            stepsChecked = false
             recordings.stopPreview()
             recordings.error = ""
         }
@@ -264,7 +287,7 @@ internal fun EditorScreen(
     val showIssue: (String, String) -> Unit = { issue, field ->
         error = issue
         errorField = field
-        if (field == "id" || field == "region") advanced = true
+        if (field == "id" || field == "region" || field == "operations") advanced = true
         if (field.startsWith("cn_") || field.startsWith("spoken_")) showTranslation = true
         destination = field
     }
@@ -300,8 +323,13 @@ internal fun EditorScreen(
                 ENGLISH_ERROR -> "spoken_en"
                 CANTONESE_ERROR -> "spoken_yue"
                 REGION_ERROR -> "region"
+                OPERATION_ERROR -> "operations"
                 else -> "id"
             })
+            return@save
+        }
+        if (reviewSteps && !stepsChecked) {
+            showIssue(OPERATION_REVIEW, "operations")
             return@save
         }
         val valid = if (recordings.entries.isEmpty()) emptySet() else {
@@ -319,12 +347,13 @@ internal fun EditorScreen(
         val index = when {
             destination.startsWith("turn-") -> 1 + destination.substringAfter('-').toInt()
             destination == "expected" -> turns.size + 2
-            destination.startsWith("cn_") || destination.startsWith("spoken_") -> turns.size + 5
+            destination == "operations" -> turns.size + 5
+            destination.startsWith("cn_") || destination.startsWith("spoken_") -> turns.size + if (advanced) 6 else 5
             else -> turns.size + 4
         }
         scroll.scrollToItem(index)
         withFrameNanos { }
-        if (destination != "region") runCatching { focus.requestFocus() }
+        if (destination != "region" && destination != "operations") runCatching { focus.requestFocus() }
         destination = ""
     }
     BackHandler(onBack = cancel)
@@ -517,10 +546,20 @@ internal fun EditorScreen(
                 val typeLabel = translated(categories.getValue(category))
                 val defaults = if (original == null) tr("标题和题号自动生成，可改标签和准备步骤", "Automatic title and ID. Edit tags and setup here.")
                     else tr("修改标题、题号、标签或准备步骤", "Edit the title, ID, tags or setup.")
-                val summary = "$regionLabel · $typeLabel · ${fields.getValue("id")}\n$defaults"
+                val stepHint = if (steps.isEmpty()) tr("人工操作", "Manual steps")
+                    else tr("人工操作 ${steps.size} 项", "${steps.size} manual steps")
+                val summary = "$regionLabel · $typeLabel · ${fields.getValue("id")}\n$defaults · $stepHint"
                 EditorSection(tr("高级设置（选填）", "More settings (optional)"), summary, advanced, { advanced = !advanced }) {
                     AdvancedFields(original == null, questions, fields, categories, quick, { quick = it },
                         available, errorField, focusField, update)
+                }
+            }
+            if (advanced) item(key = "operations") {
+                OperationFields(steps, turns, available, reviewSteps, stepsChecked, {
+                    stepsChecked = it
+                    if (error == OPERATION_REVIEW) error = ""
+                }) { values ->
+                    update("operations", JSONArray(values.map { it.toJson() }).toString())
                 }
             }
             item(key = "translation") {
@@ -663,6 +702,93 @@ private fun AdvancedFields(
         placeholder = tr("打开玩具，开始新对话。", "Turn on the toy and start a new chat.")) { update("setup", it) }
     EditorHint(tr("写给测试人看的准备步骤，例如“先清空记忆”。不会朗读给玩具，没有就留空。",
         "Add tester instructions such as “Clear the toy’s memory.” These aren’t read aloud. Leave blank if unnecessary."))
+}
+
+/**
+ * 用法：在高级设置中传入节点草稿 steps、原话 turns 和是否允许编辑 enabled。
+ * review 表示需要复核，checked 为复核勾选状态，check 回传勾选变化，change 接收完整新草稿。
+ * 无返回值。操作说明不写入话术，修改、移除只作用于当前编辑页，保存题目后才生效。
+ */
+@Composable
+private fun OperationFields(
+    steps: List<Operation>, turns: List<String>, enabled: Boolean, review: Boolean,
+    checked: Boolean, check: (Boolean) -> Unit, change: (List<Operation>) -> Unit,
+) {
+    val labels = mapOf(
+        "before" to tr("题目前", "Before question"),
+        "turn" to tr("指定轮次前", "Before a turn"),
+        "live" to tr("回答过程中", "During a reply"),
+        "after" to tr("题目完成后", "After question"),
+    )
+    val count = turns.size
+    val current = steps.map { it.aligned(count) }
+    Column(Modifier.fillMaxWidth().glass(22).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(tr("人工操作（选填）", "Manual steps (optional)"), style = MaterialTheme.typography.titleMedium)
+        EditorHint(tr("需要换会话、按键或恢复设置时添加。每个位置可写多行说明，手机不会读给玩具。",
+            "Add a step to switch chats, press a button or restore settings. Use one note per trigger. It won’t be read aloud."))
+        current.forEachIndexed { index, step ->
+            val number = index + 1
+            val replace: (Operation) -> Unit = { value -> change(current.toMutableList().apply { set(index, value) }) }
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("操作 $number", "Step $number"), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = { change(current.filterIndexed { i, _ -> i != index }) }, enabled = enabled) {
+                    Text(tr("删除节点", "Remove step"), color = MaterialTheme.colorScheme.error)
+                }
+            }
+            EditorMenu(tr("触发位置", "Trigger"), step.kind, labels, Modifier.fillMaxWidth(), enabled) { kind ->
+                replace(step.copy(kind = kind, interrupt = false).aligned(count))
+            }
+            if (step.kind == "turn" || step.kind == "live") {
+                OutlinedTextField(
+                    value = if (step.turn > 0) step.turn.toString() else "",
+                    onValueChange = { text ->
+                        if (text.isEmpty()) replace(step.copy(turn = 0))
+                        else text.toIntOrNull()?.takeIf { it > 0 }?.let { replace(step.copy(turn = it)) }
+                    },
+                    modifier = Modifier.fillMaxWidth(), label = { Text(tr("第几轮（1 至 $count）", "Turn (1–$count)")) },
+                    enabled = enabled, singleLine = true, isError = step.turn !in 1..count,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                turns.getOrNull(step.turn - 1)?.let { EditorHint(it) }
+            }
+            if (step.kind == "live") {
+                Row(Modifier.fillMaxWidth().toggleable(step.interrupt, enabled, Role.Checkbox) {
+                    replace(step.copy(interrupt = it))
+                }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(step.interrupt, onCheckedChange = null)
+                    Spacer(Modifier.width(10.dp))
+                    Text(tr("用下一轮话术立即插话", "Interrupt with the next prompt"))
+                }
+                if (step.interrupt) EditorHint(turns.getOrNull(step.turn)?.takeIf { step.turn > 0 }
+                    ?: tr("请先添加下一轮话术。", "Add the next prompt first."))
+            }
+            EditorField(tr("操作说明", "Instructions"), step.text, lines = 2, enabled = enabled,
+                placeholder = tr("请确认已进入新会话", "Confirm a new chat has started")) {
+                replace(step.copy(text = it))
+            }
+        }
+        if (!validOperations(current, count)) {
+            Text(tr("说明和轮次须完整，位置不可重复。插话须有下一轮，且下一轮前不能再安排操作。",
+                "Fill in each note and turn. Use unique triggers. An interruption needs a next turn with no step before it."),
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        OutlinedButton(onClick = {
+            val kind = labels.keys.firstOrNull { k -> current.none { it.kind == k } } ?: "turn"
+            change(current + Operation(kind, 1, "").aligned(count))
+        }, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
+            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+            Text(tr("添加操作节点", "Add manual step"))
+        }
+        if (review) {
+            Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox, onValueChange = check).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked, onCheckedChange = null)
+                Spacer(Modifier.width(10.dp))
+                Text(tr("已按新话术核对操作说明和触发轮次", "I checked the steps and turns against the new prompts."))
+            }
+        }
+    }
 }
 
 /**

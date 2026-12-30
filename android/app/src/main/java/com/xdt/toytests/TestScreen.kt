@@ -155,7 +155,12 @@ internal fun TestScreen(
         val index = draft.turn.coerceIn(0, prompt.lastIndex)
         val listState = rememberLazyListState()
         val scope = rememberCoroutineScope()
-        val condition = plan.suite?.condition(position - 1)
+        val source = sourceIndex(slot, position - 1)
+        val replay = plan.replayTurn(slot, index)
+        val condition = replay?.condition ?: plan.suite?.condition(source)
+        val operations = remember(question) { operationsOf(question) }
+        var background by remember { mutableStateOf<android.net.Uri?>(null) }
+        val needsFile = condition?.scene == "custom" && background == null && !plan.review && !draft.form
         // 首次组合就应用方案参数，防止自动播放拿到上一题或个人偏好中的音色。
         val reader = rememberReader(condition) { if (model.plan === plan) model.played(slot, it) }
         val locale = if (reader.language == "auto") defaultLocale(question) else reader.language
@@ -171,16 +176,22 @@ internal fun TestScreen(
                 }
             }
         }
-        val timing = plan.timing
+        // 现场操作需要人判断时机，不能再让同一轮的延时策略抢先插话。
+        val policy = replay?.timing ?: plan.timing
+        val timing = if (operations.any { it.kind == "live" && it.turn == index + 1 })
+            policy.copy(interruptUid = "") else policy
         val cue = remember(catalog, timing, locale, bank) {
             val source = bank.byId[timing.interruptUid]
             if (catalog == null || source == null) null
             else resolveSpeech(catalog, source, timing.interruptTurn, locale, timing.speaker)
         }
-        SideEffect { reader.setup(condition, timing, cue) }
+        SideEffect {
+            reader.setup(condition, timing, cue)
+            reader.replayBackground(background)
+        }
         val submit: (JSONObject, Boolean) -> Unit = { record, advance ->
             reader.stop()
-            (plan.drafts[slot] ?: draft).attach(record, plan.suite, position)
+            (plan.drafts[slot] ?: draft).attach(record, plan.suite, source + 1)
             onSubmit(record, advance)
         }
         var options by rememberSaveable { mutableStateOf(false) }
@@ -190,25 +201,92 @@ internal fun TestScreen(
             plan.requested = null
             if (plan.started || plan.drafts.isNotEmpty()) confirmExit = true else onBack()
         }
+        val automatic = plan.requested == slot || plan.mode != AdvanceMode.MANUAL
+        val guided = !plan.review && !draft.answered && !draft.manualControl &&
+            (automatic || draft.pausedAtNode || draft.finishing)
+        val live = reader.phase in listOf("calibrating", "waiting", "speaking", "silence", "complete", "timeout", "noisy")
+        val action = nextOperation(operations, draft, live, guided)
+        val held = action != null || needsFile
+        val listeningNow = reader.phase in listOf("calibrating", "waiting", "speaking", "silence")
+        val awaitingAction = guided && operations.any { it.marker() !in draft.confirmed }
+        TrackTask(plan.clock, (held && !listeningNow) || options || confirmExit)
+        // 保存正在等待的节点。进程被回收后只显示提示，直到用户再次确认才开麦。
+        LaunchedEffect(action, slot, plan.requested) {
+            if (action != null && !draft.pausedAtNode) {
+                if (action.kind != "live") reader.stop()
+                model.update(slot, (plan.drafts[slot] ?: draft).copy(guided = true, pausedAtNode = true))
+            }
+        }
+        val finish: () -> Unit = {
+            reader.stop()
+            reader.halt("finished")
+            plan.drafts[slot]?.playback?.let(onAnswered)
+            if (!plan.isQueue) plan.stop()
+        }
         val advance: () -> Unit = {
             // 自然完成和手动推进共用同一路径，收掉旧话筒再发出下一轮请求。
             if (index < prompt.lastIndex) {
                 reader.stopSpeech()
-                model.update(slot, (plan.drafts[slot] ?: draft).copy(turn = index + 1))
+                model.update(slot, (plan.drafts[slot] ?: draft).copy(turn = index + 1, pausedAtNode = false))
                 plan.requested = slot
                 scope.launch { listState.scrollToItem(1) }
-            } else {
+            } else if (operations.any { it.kind == "after" && it.marker() !in draft.confirmed }) {
                 reader.stop()
-                reader.halt("finished")
-                plan.drafts[slot]?.playback?.let(onAnswered)
-                if (!plan.isQueue) plan.stop()
+                plan.requested = null
+                model.update(slot, (plan.drafts[slot] ?: draft).copy(finishing = true, guided = true))
+            } else {
+                finish()
             }
         }
         LaunchedEffect(catalog, line, plan.requested) {
             if (catalog != null && line == null && plan.requested == slot) plan.stop()
         }
-        AutoPlayback(slot, reader, plan, line, advance)
-        if (options) RunOptions(if (plan.isQueue) total - position + 1 else 0, bank, { options = false }, plan) { mode, delay, policy ->
+        val silence = if (replay == null) plan.quietMs else replay.quietMs ?: 2000
+        AutoPlayback(slot, reader, plan, line.takeUnless { held }, silence) { if (!held) advance() }
+        val pauseTask: () -> Unit = {
+            reader.stop()
+            plan.requested = null
+            model.saveAndLeave()
+        }
+        if (action != null) {
+            val blockNote = tr("未完成操作 · ", "Unmet action · ") + action.text
+            val missed = action.kind == "live" && !listeningNow
+            val next = when {
+                action.interrupt -> prompt.getOrNull(index + 1)
+                action.kind == "before" || action.kind == "turn" -> line?.text ?: prompt[index]
+                else -> null
+            }
+            OperationPrompt("$number · ${question.getString("title")}", action, next, missed,
+                questionUid(slot) in plan.task.deferred,
+                proceed = {
+                    if (action.interrupt) reader.stopSpeech()
+                    val current = plan.drafts[slot] ?: draft
+                    model.update(slot, current.confirm(action))
+                    when {
+                        action.kind == "after" -> finish()
+                        action.interrupt -> advance()
+                        action.kind == "live" && reader.phase in listOf("off", "timeout", "noisy", "unavailable") -> advance()
+                        action.kind != "live" -> {
+                            if (!automatic) plan.start(slot, plan.preferredMode)
+                            plan.requested = slot
+                        }
+                    }
+                },
+                retry = {
+                    reader.stop()
+                    model.start(plan.preferredMode, plan.quietMs, plan.timing)
+                },
+                manual = {
+                    reader.stop()
+                    // 只接管当前题次，正常判定后沿用已确认的清单模式。恢复旧断点时仍维持静默。
+                    plan.requested = null
+                    model.update(slot, (plan.drafts[slot] ?: draft).copy(guided = false, pausedAtNode = false, manualControl = true))
+                },
+                block = {
+                    submit(createTestRecord(question, environment, 4, values = mapOf("actual" to blockNote)), true)
+                }, pause = pauseTask)
+        } else if (needsFile) SelectReplayBackground({ background = it }, pauseTask)
+        if (options) RunOptions(if (plan.isQueue) total - position + 1 else 0, bank, { options = false }, plan) { mode, delay, policy, _, _ ->
             options = false
             model.start(mode, delay, policy)
             scope.launch { listState.scrollToItem(1) }
@@ -256,7 +334,7 @@ internal fun TestScreen(
                 Text(tr("缺少本轮的本机录音，请返回检查题目。", "This turn has no local recording. Check the question."),
                     Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
             }
-            AutoStatus(reader, plan, advance)
+            AutoStatus(reader, plan, advance, silence)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 state = listState,
@@ -289,6 +367,17 @@ internal fun TestScreen(
                         if (question.optString("setup").isNotBlank()) {
                             TestInstruction(tr("操作准备", "Setup"), question.getString("setup"), translation?.optString("setup"))
                         }
+                        if (!guided && operations.isNotEmpty()) {
+                            for (step in operations) {
+                                val label = when (step.kind) {
+                                    "before" -> tr("题前准备", "Before starting")
+                                    "after" -> tr("题后恢复", "After finishing")
+                                    "turn" -> tr("第 ${step.turn} 轮前", "Before turn ${step.turn}")
+                                    else -> tr("第 ${step.turn} 轮回答中", "During reply ${step.turn}")
+                                }
+                                TestInstruction(label, step.text)
+                            }
+                        }
                     }
                 }
                 item {
@@ -314,7 +403,7 @@ internal fun TestScreen(
                                         OutlinedButton(
                                             onClick = {
                                                 reader.stopSpeech()
-                                                plan.stop()
+                                                if (!draft.manualControl) plan.stop()
                                                 model.update(slot, (plan.drafts[slot] ?: draft).copy(turn = index + delta))
                                                 scope.launch { listState.scrollToItem(1) }
                                             },
@@ -347,13 +436,14 @@ internal fun TestScreen(
                 Text(tr("当前环境  ·  $batch  ·  $firmware", "Setup  ·  $batch  ·  $firmware"), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = { reader.stop(); model.update(slot, (plan.drafts[slot] ?: draft).copy(form = true)) }, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { reader.stop(); model.update(slot, (plan.drafts[slot] ?: draft).copy(form = true)) },
+                        enabled = !awaitingAction, modifier = Modifier.weight(1f)) {
                         Text(if (draft.values.isNotEmpty() || draft.score != 0 || draft.risk) tr("继续填写", "Edit draft")
                             else if (latest == null) tr("记录结果", "Log result") else tr("记录复测", "Log retest"))
                     }
                     Button(
                         onClick = { submit(createTestRecord(question, environment, 1), position < total) },
-                        enabled = draft.values.isEmpty() && draft.score == 0 && !draft.risk,
+                        enabled = draft.values.isEmpty() && draft.score == 0 && !draft.risk && !awaitingAction,
                         modifier = Modifier.weight(1.3f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
                     ) { Text(if (if (plan.review) plan.pending.size > 1 else position < total) tr("通过并下一题", "Pass & next") else tr("通过并保存", "Pass & save")) }
@@ -403,8 +493,11 @@ private fun RecordForm(
     var risk by remember { mutableStateOf(draft.risk) }
     var values by remember { mutableStateOf(draft.values) }
     val estimates = remember(draft.playback) { draft.estimates() }
-    val interrupted = remember(draft.rounds) {
-        draft.rounds.values.any { (JSONObject(it).optJSONObject("timing")?.optInt("interruptions") ?: 0) > 0 }
+    val interrupted = remember(draft.rounds, draft.confirmed) {
+        draft.rounds.values.any { raw ->
+            val row = JSONObject(raw)
+            row.optBoolean("manualInterrupt") || (row.optJSONObject("timing")?.optInt("interruptions") ?: 0) > 0
+        } || (question.optString("cat") == "I" && draft.confirmed.any { it.startsWith("live@") })
     }
     SideEffect {
         if (score != draft.score || risk != draft.risk || values != draft.values) {

@@ -27,9 +27,9 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 internal val suiteVoices = listOf("female", "male", "boy", "girl", "senior", "soft", "fast")
-private val suiteLanguages = listOf("auto", "zh-CN", "zh-HK", "en-US", "en-GB", "en-AU")
-private val suiteRates = listOf(.75f, .8f, .9f, 1f, 1.1f, 1.2f, 1.25f, 1.3f, 1.4f, 1.5f)
-private val suiteScenes = listOf(
+internal val suiteLanguages = listOf("auto", "zh-CN", "zh-HK", "en-US", "en-GB", "en-AU")
+internal val suiteRates = listOf(.75f, .8f, .9f, 1f, 1.1f, 1.2f, 1.25f, 1.3f, 1.4f, 1.5f)
+internal val suiteScenes = listOf(
     "quiet", "city", "car", "metro", "station", "construction", "mall", "market", "cafe",
     "school", "office", "crowd", "home", "kitchen", "fan", "park", "shore", "rain",
 )

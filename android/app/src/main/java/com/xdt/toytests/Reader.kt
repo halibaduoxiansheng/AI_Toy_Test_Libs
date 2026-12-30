@@ -130,6 +130,10 @@ internal class Reader(context: Context, private val onPlayed: (String) -> Unit) 
     var progress by mutableFloatStateOf(0f)
         private set
     private var uri: Uri? = null
+    /** 用法：锁定原条件复测时传入本题临时选择的 file。无返回值，保持个人背景音偏好和持久化路径不变。 */
+    fun replayBackground(file: Uri?) {
+        if (controlled && scene == "custom") uri = file
+    }
     private var active: SpeechLine? = null
     private var condition by mutableStateOf<RunCondition?>(null)
     val controlled get() = condition != null
@@ -354,6 +358,7 @@ internal class Reader(context: Context, private val onPlayed: (String) -> Unit) 
         val target = cue
         val request = condition
         val problem = when {
+            request?.scene == "custom" && uri == null -> "condition_mismatch"
             request?.speaker == "own" && line.recording?.isFile != true -> "recording_missing"
             request != null && request.speaker != "own" && line.recording != null -> "condition_mismatch"
             request != null && request.locale != "auto" && request.locale != line.locale -> "condition_mismatch"

@@ -30,6 +30,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         private set
     var notice by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
+    var completedReport by mutableStateOf<String?>(null)
+    var replaySelection by mutableStateOf<List<JSONObject>?>(null)
 
     private val writer = Dispatchers.IO.limitedParallelism(1)
     var suites by mutableStateOf<List<TestSuite>>(emptyList())
@@ -127,25 +129,39 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
 
     /** 用法：从筛选结果 ids 打开 uid。无返回值，普通浏览不生成断点，播放或填写后才开始保存。 */
     fun open(ids: List<String>, uid: String) {
-        plan = TestPlan().also { it.environment = bank?.environment ?: JSONObject() }
+        plan = TestPlan(task = TaskSettings(checkOperations = true)).also { it.environment = bank?.environment ?: JSONObject() }
         order = ids
         active = uid
     }
 
-    /** 用法：传入已确认的清单 ids、推进 mode、静音 quietMs 和计时 timing。无返回值，按题号去重。 */
-    fun openQueue(ids: List<String>, mode: AdvanceMode, quietMs: Int, timing: TimingPolicy) {
+    /** 用法：传入清单 ids、推进 mode、静音 quietMs、计时 timing、确认环境 environment、后测题号 deferred 与显示名 title。无返回值。 */
+    fun openQueue(ids: List<String>, mode: AdvanceMode, quietMs: Int, timing: TimingPolicy,
+                  environment: JSONObject, deferred: Set<String>, title: String) {
         val valid = ids.distinct().filter { bank?.byId?.containsKey(it) == true }
-        val first = valid.firstOrNull() ?: return
-        open(valid, first)
-        plan = TestPlan(isQueue = true).also { it.environment = bank!!.environment }
+        if (valid.isEmpty()) return
+        val task = TaskSettings(title, deferred, checkOperations = true)
+        order = task.ordered(valid, null)
+        active = order.first()
+        plan = TestPlan(isQueue = true, task = task).also { it.environment = environment }
         start(mode, quietMs, timing)
     }
 
-    /** 用法：传入已通过检查的方案 suite 和首题环境 environment，生成独立的条件序列。无返回值。 */
-    fun openSuite(suite: TestSuite, environment: JSONObject) {
-        order = suite.slots()
+    /** 用法：传入核对后的复测项 items、模式 mode、目标环境 environment、后测题号 deferred 和名称 title。无返回值，保留同题不同条件。 */
+    fun openReplay(items: List<ReplayItem>, mode: AdvanceMode, environment: JSONObject, deferred: Set<String>, title: String) {
+        if (items.isEmpty() || items.any { it.turns.isEmpty() }) return
+        val task = TaskSettings(title, deferred, items.map { it.key }, true)
+        order = task.ordered(items.map { it.uid }, null)
         active = order.first()
-        plan = TestPlan(isQueue = true, suite = suite).also { it.environment = environment }
+        plan = TestPlan(isQueue = true, task = task, replay = items).also { it.environment = environment }
+        start(mode, 2000, TimingPolicy())
+    }
+
+    /** 用法：传入已通过检查的方案 suite、首题环境 environment 与后测题号 deferred，生成独立的条件序列。无返回值。 */
+    fun openSuite(suite: TestSuite, environment: JSONObject, deferred: Set<String>) {
+        val task = TaskSettings(suite.name, deferred, checkOperations = true)
+        order = task.ordered(suite.ids, suite)
+        active = order.first()
+        plan = TestPlan(isQueue = true, suite = suite, task = task).also { it.environment = environment }
         start(suite.mode, suite.quietMs, suite.timing)
     }
 
@@ -156,7 +172,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         plan.signature = ""
         plan.start(slot, mode, quiet)
         val step = plan.drafts[slot] ?: StepDraft()
-        plan.drafts[slot] = step.copy(answered = false)
+        plan.drafts[slot] = step.copy(answered = false, guided = mode != AdvanceMode.MANUAL,
+            pausedAtNode = false, manualControl = false, finishing = false)
         checkpoint()
     }
 
@@ -177,8 +194,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         val slot = active ?: return
         val draft = plan.drafts[slot]
         if (busy || (!plan.started && draft == null && plan.drafts.isEmpty())) return
-        val ids = plan.suite?.ids ?: order
-        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing)
+        val ids = plan.sourceIds(order)
+        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing, plan.task)
         val change = ProgressChange(plan.id, plan.checkpoint(order, slot, ids), slot, draft)
         viewModelScope.launch {
             try {
@@ -195,8 +212,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
     /** 用法：用户选择保留并返回时调用，无参数，无返回值。等待落盘成功才关闭页面。 */
     fun saveAndLeave() {
         val slot = active ?: return
-        val ids = plan.suite?.ids ?: order
-        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing)
+        val ids = plan.sourceIds(order)
+        if (plan.signature.isEmpty()) plan.signature = questionSignature(bank ?: return, ids, plan.timing, plan.task)
         val change = ProgressChange(plan.id, plan.checkpoint(order, slot, ids), slot, plan.drafts[slot])
         execute("进度未保存，请检查存储空间", { store.saveProgress(change) }) {
             published(change)
@@ -209,10 +226,17 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         val current = bank ?: return
         execute("题目或打断话术已变化，请检查题库后再继续", {
             require(head.valid(current))
-            store.steps(head.id)
-        }) { steps ->
+            val replay = if (head.task.replayKeys.isEmpty()) emptyList() else {
+                val lookup = current.records.associateBy { it.getString("key") }
+                val rows = head.task.replayKeys.map { lookup.getValue(it) }
+                checkReplays(getApplication(), current, rows).also { items ->
+                    require(items.map { it.uid } == head.ids && items.all { it.problem.isEmpty() })
+                }
+            }
+            store.steps(head.id) to replay
+        }) { (steps, replay) ->
             order = head.order()
-            plan = TestPlan.restore(head, steps)
+            plan = TestPlan.restore(head, steps, replay)
             active = order[head.position]
         }
     }
@@ -307,7 +331,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         val remaining = if (after.isQueue) order.indices.firstOrNull { it !in after.graded }?.let(order::get)
             else order.firstOrNull { it in after.drafts }
         val destination = next ?: remaining ?: slot
-        val ids = after.suite?.ids ?: order
+        val ids = after.sourceIds(order)
+        if (after.isQueue) record.put("task", after.taskSnapshot(slot, order, remaining == null))
         val header = if (remaining == null) null else after.checkpoint(order, destination, ids)
         val change = ProgressChange(after.id, header, slot)
         execute("保存失败，未写入本次记录。请检查剩余空间后重试。", {
@@ -317,7 +342,7 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
             published(change)
             if (after.isQueue && remaining == null) {
                 leave()
-                notice = "清单已全部判定，记录已保存"
+                completedReport = after.id
             } else {
                 plan = after
                 if (remaining == null) after.started = false
@@ -386,6 +411,8 @@ internal class ToyModel(app: Application) : AndroidViewModel(app) {
         }) {
             bank = data
             hasBackup = true
+            completedReport = null
+            replaySelection = null
             generation++
             leave()
             notice = "已替换整库，导入前的副本可在文件同步中导出"

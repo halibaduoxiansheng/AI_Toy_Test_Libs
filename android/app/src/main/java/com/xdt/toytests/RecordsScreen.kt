@@ -26,12 +26,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +96,7 @@ private fun recordText(record: JSONObject, categories: Map<String, String>, labe
         for (key in listOf("time", "actual", "asr", "notes", "stage")) add(record.optString(key))
         for (key in environmentNames.keys) add(env.optString(key))
         add(record.optJSONObject("suite")?.optString("name").orEmpty())
+        add(record.optJSONObject("task")?.optString("title").orEmpty())
         val rounds = record.optJSONArray("rounds")
         for (index in 0 until (rounds?.length() ?: 0)) {
             val played = rounds?.optJSONObject(index) ?: continue
@@ -125,6 +128,8 @@ private fun recordText(record: JSONObject, categories: Map<String, String>, labe
  * 用法：在底部导航的记录页调用，显示筛选后的统计和从新到旧的实测明细。
  * 参数 records 按保存先后排列，questionIds 为当前题库可用的内部标识集合，
  * onRetest 接收需要重新测试的原题标识，categories 为分类编号与中文名称的映射。
+ * reportId 指向刚完成或从历史选中的任务，onReport 切换报告，传空表示关闭。
+ * onReportRetest 接收待复测的原始快照，onCompare 打开固件对比。
  * 返回 Unit。页面只读取记录，题库更新或删除题目后依然展示当时的原话。
  */
 @Composable
@@ -133,7 +138,13 @@ fun RecordsScreen(
     questionIds: Set<String>,
     onRetest: (String) -> Unit,
     categories: Map<String, String> = emptyMap(),
+    reportId: String?,
+    onReport: (String?) -> Unit,
+    onReportRetest: (List<JSONObject>) -> Unit,
+    onCompare: () -> Unit,
 ) {
+    var history by rememberSaveable { mutableStateOf(reportId != null) }
+    var filteredReport by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var batch by rememberSaveable { mutableStateOf("") }
     var score by rememberSaveable { mutableStateOf("") }
@@ -166,20 +177,49 @@ fun RecordsScreen(
     labels["asset"] = tr("内置语音", "Built-in audio")
     labels["recording"] = tr("我的录音", "My recording")
     labels["tts"] = tr("本机语音合成", "Device TTS")
+    for (field in environmentNames.values) labels[field] = translated(field)
+    val words = ReportWords(LocalEnglish.current, labels, categories)
+
+    // 任务报告直接按任务编号读取。即使记录页保留了上一次的筛选，也不会截掉本次结果。
+    if (reportId != null) {
+        val task = remember(records, reportId) { reportTask(records, reportId) }
+        // 新任务结束后始终显示自己的概览，不能沿用上一份报告停留的异常详情页。
+        key(reportId) {
+            ReportPage(task, words, questionIds, onBack = {
+                history = true
+                filteredReport = false
+                onReport(null)
+            }, onRetest = onReportRetest, onCompare = onCompare)
+        }
+        return
+    }
+    if (history) {
+        ReportHistory(records, words, { history = false }, onReport)
+        return
+    }
+
     val index = remember(records, categories, labels) {
         records.asReversed().map { it to recordText(it, categories, labels) }
     }
     // 导入另一份题库后，旧筛选中的批次可能已不存在，避免把新库误显示为空。
     val activeBatch = batch.takeIf { it in batches }.orEmpty()
     val visible = remember(index, query, activeBatch, score, riskOnly) {
-        val words = normalizeRecordText(query).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val keywords = normalizeRecordText(query).split(Regex("\\s+")).filter { it.isNotEmpty() }
         index.mapNotNull { (record, text) ->
             record.takeIf {
                 (activeBatch.isEmpty() || activeBatch == it.getJSONObject("env").optString("batch")) &&
                     (score.isEmpty() || score == it.optInt("score").toString()) &&
-                    (!riskOnly || it.optBoolean("risk")) && words.all { word -> word in text }
+                    (!riskOnly || it.optBoolean("risk")) && keywords.all { word -> word in text }
             }
         }
+    }
+
+    if (filteredReport) {
+        val summary = remember(visible, words) {
+            ReportTask(words.text("筛选汇总", "Filtered summary"), visible.asReversed())
+        }
+        ReportPage(summary, words, questionIds, { filteredReport = false }, onReportRetest, onCompare)
+        return
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -187,7 +227,7 @@ fun RecordsScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(tr("测试记录", "Test results"), Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            ReportTabs(false, Modifier.weight(1f)) { history = true }
             if (showTop) {
                 IconButton(onClick = { scope.launch { listState.scrollToItem(0) } }) {
                     Icon(Icons.Default.ArrowUpward, contentDescription = tr("回到筛选区", "Back to filters"))
@@ -247,7 +287,12 @@ fun RecordsScreen(
                     }
                 }
             } else {
-                item { RecordSummary(visible) }
+                item {
+                    RecordSummary(visible)
+                    OutlinedButton(onClick = { filteredReport = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(tr("生成筛选报告 · ${visible.size} 次", "Report for ${visible.size} filtered results"))
+                    }
+                }
                 items(visible, key = { "record/${it.getString("key")}" }) { record ->
                     RecordCard(record) { selected = record.getString("key") }
                 }
@@ -258,9 +303,12 @@ fun RecordsScreen(
     selected?.let { key ->
         records.find { it.getString("key") == key }?.let { record ->
             val uid = record.getJSONObject("q").getString("uid")
-            RecordDetails(record, categories, uid in questionIds, onClose = { selected = null }) {
+            RecordDetails(record, categories, uid in questionIds, onClose = { selected = null }, ordinaryRetest = {
                 selected = null
                 onRetest(uid)
+            }) {
+                selected = null
+                onReportRetest(listOf(record))
             }
         }
     }
@@ -317,7 +365,7 @@ private fun RecordSummary(records: List<JSONObject>) {
 
 /** 用法：列表传入实测记录 record 和打开快照的回调 onOpen，展示单次结果摘要，返回 Unit。 */
 @Composable
-private fun RecordCard(record: JSONObject, onOpen: () -> Unit) {
+internal fun RecordCard(record: JSONObject, onOpen: () -> Unit) {
     val question = record.getJSONObject("q")
     val env = record.getJSONObject("env")
     val description = listOf(record.optString("time"), env.optString("batch"), env.optString("firmware"),
@@ -474,7 +522,8 @@ private fun RecordField(label: String, value: String) {
 /**
  * 用法：点击一条记录后展示只读详情，允许长按复制证据和原始话术。
  * 参数 record 为历史快照，categories 为分类映射，canRetest 表示原题仍在当前题库中，
- * onClose 关闭详情，onRetest 仅请求打开当前原题，不修改本次结果。返回 Unit。
+ * onClose 关闭详情，ordinaryRetest 为原记录页的普通复测，onRetest 请求按原条件复测。
+ * 返回 Unit。两个复测入口都不会修改本次结果。
  */
 @Composable
 internal fun RecordDetails(
@@ -482,6 +531,7 @@ internal fun RecordDetails(
     categories: Map<String, String>,
     canRetest: Boolean,
     onClose: () -> Unit,
+    ordinaryRetest: (() -> Unit)? = null,
     onRetest: () -> Unit,
 ) {
     val q = record.getJSONObject("q")
@@ -537,7 +587,14 @@ internal fun RecordDetails(
                 }
             }
         },
-        confirmButton = { if (canRetest) Button(onClick = onRetest) { Text(tr("回到原题复测", "Retest")) } },
+        confirmButton = {
+            if (canRetest) Column(horizontalAlignment = Alignment.End) {
+                Button(onClick = onRetest) { Text(tr("按原条件复测", "Retest original setup")) }
+                ordinaryRetest?.let { action ->
+                    TextButton(onClick = action) { Text(tr("回到原题复测", "Open current question")) }
+                }
+            }
+        },
         dismissButton = { TextButton(onClick = onClose) { Text(tr("关闭", "Close")) } },
     )
 }

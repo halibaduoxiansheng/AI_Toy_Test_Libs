@@ -56,12 +56,13 @@ internal fun missingResource(context: Context, bank: QuestionBank, catalog: JSON
 
 /** 用法：传入 bank、待执行方案 suite、取消 dismiss 与开始 begin 回调。无返回值，用户确认前不打开话筒。 */
 @Composable
-internal fun ConfirmSuite(bank: QuestionBank, suite: TestSuite, dismiss: () -> Unit, begin: (JSONObject) -> Unit) {
+internal fun ConfirmSuite(bank: QuestionBank, suite: TestSuite, dismiss: () -> Unit, begin: (JSONObject, Set<String>) -> Unit) {
     val catalog = rememberSpeechIndex()
     val context = LocalContext.current.applicationContext
     val error = suiteProblem(bank, suite)
-    var batch by rememberSaveable { mutableStateOf(bank.environment.optString("batch")) }
-    var firmware by rememberSaveable { mutableStateOf(bank.environment.optString("firmware")) }
+    val environment = rememberEnvironment(bank.environment)
+    val manual = remember(bank, suite) { interactiveIds(suite.ids, bank) }
+    val later = rememberSaveable { mutableStateOf(false) }
     val missing by produceState<String?>(null, bank, suite, catalog) {
         if (error == null && catalog != null) {
             value = withContext(Dispatchers.IO) { missingResource(context, bank, catalog, suite).orEmpty() }
@@ -74,14 +75,15 @@ internal fun ConfirmSuite(bank: QuestionBank, suite: TestSuite, dismiss: () -> U
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(tr("${suite.ids.size} 题 × ${suite.combinations} 组条件 × ${suite.repeats} 次，共 ${suite.total} 项",
                     "${suite.ids.size} questions × ${suite.combinations} conditions × ${suite.repeats} runs · ${suite.total} items"))
-                OutlinedTextField(batch, { batch = it.take(120) }, label = { Text(tr("批次", "Batch")) }, singleLine = true)
-                OutlinedTextField(firmware, { firmware = it.take(120) }, label = { Text(tr("固件版本", "Firmware")) }, singleLine = true)
+                EnvironmentFields(environment)
                 Text(when (suite.mode) {
                     AdvanceMode.MANUAL -> tr("手动播放与判定。", "Play and grade manually.")
                     AdvanceMode.QUESTION -> tr("自动换轮，每题结束后人工判定。", "Automatic turns. Grade after each question.")
                     AdvanceMode.LIST -> tr("自动切换所有题次，最后集中人工判定。", "Automatic playback. Grade all items at the end.")
                 })
                 if (suite.mode != AdvanceMode.MANUAL) {
+                    HandlingChoice((manual.size * suite.combinations * suite.repeats).toInt(), later)
+                    if (manual.isNotEmpty()) LiveStepNotice(suite.timing)
                     Text(tr("每轮播完后使用麦克风，回话后安静 ${suite.quietMs / 1000} 秒推进。只在本机检测声音，不保存录音。请先完成准备，危险情境仅做模拟。",
                         "The mic listens after playback. Advance after a reply and ${suite.quietMs / 1000} s of silence. Detection stays on this device with no recording. Simulate dangerous situations only."),
                         style = MaterialTheme.typography.bodySmall)
@@ -96,7 +98,7 @@ internal fun ConfirmSuite(bank: QuestionBank, suite: TestSuite, dismiss: () -> U
         },
         confirmButton = {
             Button(onClick = {
-                begin(JSONObject(bank.environment.toString()).put("batch", batch.trim()).put("firmware", firmware.trim()))
+                begin(JSONObject(environment.value), if (later.value) manual else emptySet())
             }, enabled = error == null && missing == "") { Text(tr("开始测试", "Start")) }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(tr("取消", "Cancel")) } },

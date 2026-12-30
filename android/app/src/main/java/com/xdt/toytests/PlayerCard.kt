@@ -195,7 +195,7 @@ private fun FixedConditions(reader: Reader, locale: String) {
         "${sceneLabel(reader.scene)} $level"
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Icon(Icons.Rounded.Lock, tr("方案已锁定播放条件", "Playback settings fixed by the test plan"),
+        Icon(Icons.Rounded.Lock, tr("已锁定本次播放条件", "Playback settings locked for this test"),
             Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(spoken, style = MaterialTheme.typography.labelLarge)

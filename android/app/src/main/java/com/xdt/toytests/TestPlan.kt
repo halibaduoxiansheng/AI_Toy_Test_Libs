@@ -17,6 +17,9 @@ internal class TestPlan(
     val suite: TestSuite? = null,
     val id: String = java.util.UUID.randomUUID().toString(),
     timing: TimingPolicy = suite?.timing ?: TimingPolicy(),
+    val task: TaskSettings = TaskSettings(),
+    val clock: TaskClock = TaskClock(),
+    val replay: List<ReplayItem> = emptyList(),
 ) {
     var timing by mutableStateOf(timing)
     val drafts = mutableStateMapOf<String, StepDraft>()
@@ -35,6 +38,13 @@ internal class TestPlan(
     var review by mutableStateOf(false)
         private set
     var showReview by mutableStateOf(false)
+
+    /** 用法：传入执行顺序 order，返回保存断点所需的原题号。保留复测记录和题目的一一对应关系。 */
+    fun sourceIds(order: List<String>): List<String> = suite?.ids ?: if (replay.isNotEmpty()) replay.map { it.uid } else order
+
+    /** 用法：传入执行位置 slot 以及当前轮次 turn（零基），返回该轮原始复测参数，普通任务或降级复测返回空。 */
+    fun replayTurn(slot: String, turn: Int): ReplayTurn? =
+        replay.getOrNull(sourceIndex(slot, -1))?.turns?.getOrNull(turn)
 
     /** 用法：从当前题开始自动测试。uid 是首题，next 是执行方式，delay 是静音时长。无返回值。 */
     fun start(uid: String, next: AdvanceMode = mode, delay: Int = quietMs) {
@@ -106,10 +116,10 @@ internal class TestPlan(
     /** 用法：传入题单 order、目标位置 slot、固定的原题号 ids，返回不含活动播放请求的断点头。 */
     fun checkpoint(order: List<String>, slot: String, ids: List<String>): Checkpoint =
         Checkpoint(id, System.currentTimeMillis(), suite, ids, signature, order.indexOf(slot),
-            drafts[slot]?.turn ?: 0, isQueue, preferredMode, quietMs, timing, review, graded, environment)
+            drafts[slot]?.turn ?: 0, isQueue, preferredMode, quietMs, timing, review, graded, environment, task, clock.elapsed())
 
     /** 用法：人工判定写盘前调用，无参数。返回独立计划，防止保存失败时误清草稿或提前开麦。 */
-    fun forCommit(): TestPlan = TestPlan(mode, quietMs, isQueue, suite, id, timing).also {
+    fun forCommit(): TestPlan = TestPlan(mode, quietMs, isQueue, suite, id, timing, task, clock, replay).also {
         it.drafts.putAll(drafts)
         it.pending.putAll(pending)
         it.review = review
@@ -122,8 +132,9 @@ internal class TestPlan(
 
     companion object {
         /** 用法：确认恢复后传入断点 head 和草稿 steps，返回静止计划。不会自行触发朗读或监听。 */
-        fun restore(head: Checkpoint, steps: Map<String, StepDraft>): TestPlan =
-            TestPlan(head.mode, head.quietMs, head.queue, head.suite, head.id, head.timing).also { plan ->
+        fun restore(head: Checkpoint, steps: Map<String, StepDraft>, replay: List<ReplayItem> = emptyList()): TestPlan =
+            TestPlan(head.mode, head.quietMs, head.queue, head.suite, head.id, head.timing,
+                head.task, TaskClock(head.elapsedMs), replay).also { plan ->
                 // 恢复自动配置供下次确认，但保存当前草稿不应顺带自动播放下一题。
                 plan.stop()
                 plan.environment = head.environment

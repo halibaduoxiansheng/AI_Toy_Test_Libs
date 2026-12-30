@@ -146,6 +146,15 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
     val holder = rememberSaveableStateHolder()
     val slot = model.active
     val selected = slot?.let { bank.byId[questionUid(it)] }
+    var reportId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(model.completedReport) {
+        model.completedReport?.let {
+            reportId = it
+            navigate(3)
+            model.completedReport = null
+        }
+    }
+    val retest: (List<JSONObject>) -> Unit = { rows -> model.replaySelection = rows }
     var queue by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var seed by rememberSaveable { mutableStateOf<String?>(null) }
     var launching by rememberSaveable { mutableStateOf<String?>(null) }
@@ -193,20 +202,31 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
     }
     val launch: (TestSuite) -> Unit = { launching = it.toJson().toString() }
     val choose: (List<String>) -> Unit = { queue = ArrayList(it) }
+    val queueTitle = if (page == 0) tr("快速测试", "Quick test") else tr("测试清单", "Playlist")
+    val replayTitle = tr("按原条件复测", "Original settings retest")
+    model.replaySelection?.let { rows ->
+        ConfirmReplay(rows, bank, dismiss = { model.replaySelection = null }, ordinary = { ids ->
+            model.replaySelection = null
+            choose(ids)
+        }) { items, mode, environment, deferred ->
+            model.replaySelection = null
+            model.openReplay(items, mode, environment, deferred, replayTitle)
+        }
+    }
     queue?.let { ids ->
-        RunOptions(ids.size, bank, { queue = null }, save = { mode, quietMs, timing ->
+        RunOptions(ids.size, bank, { queue = null }, ids = ids, save = { mode, quietMs, timing ->
             queue = null
             openSuite(TestSuite(ids = ids, mode = mode, quietMs = quietMs, timing = timing))
-        }) { mode, quietMs, timing ->
+        }) { mode, quietMs, timing, environment, deferred ->
             queue = null
-            model.openQueue(ids, mode, quietMs, timing)
+            model.openQueue(ids, mode, quietMs, timing, environment, deferred, queueTitle)
         }
     }
     launching?.let { json ->
         val suite = remember(json) { TestSuite.fromJson(JSONObject(json)) }
-        ConfirmSuite(bank, suite, { launching = null }) { environment ->
+        ConfirmSuite(bank, suite, { launching = null }) { environment, deferred ->
             launching = null
-            model.openSuite(suite, environment)
+            model.openSuite(suite, environment, deferred)
         }
     }
     if (selected != null && model.plan.showReview) PendingReview(model, bank)
@@ -254,14 +274,16 @@ private fun Screens(model: ToyModel, bank: QuestionBank, page: Int, settings: @C
                             { navigate(if (page == 7) suiteOrigin else 0) }, model::saveSuite, model::deleteSuite, launch)
                     }
                 }
-                3 -> RecordsScreen(bank.records, bank.byId.keys, { model.open(listOf(it), it) }, model.categories)
+                3 -> RecordsScreen(bank.records, bank.byId.keys, { model.open(listOf(it), it) }, model.categories,
+                    reportId, { reportId = it }, retest, { navigate(6) })
                 5 -> Column {
                     IconButton(onClick = { navigate(0) }) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("返回首页", "Back to home"))
                     }
                     TransferScreen(model, bank)
                 }
-                6 -> FirmwareComparison(bank, { navigate(0) }, choose)
+                6 -> FirmwareComparison(bank, { navigate(0) }, retest)
+                9 -> FailureScreen(bank, { navigate(0) }, retest)
                 8 -> GroupsScreen(model, bank, groupId, { groupId = it }, { navigate(groupOrigin) }, openSuite)
                 else -> settings()
             }

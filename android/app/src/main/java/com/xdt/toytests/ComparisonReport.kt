@@ -26,10 +26,15 @@ internal data class ComparisonReport(
     val excluded: Int,
 ) {
     val pairs = entries.count { it.a != null && it.b != null }
+
+    // 旧接口 retest 仍按题号去重，原条件复测改传每个退步条件的 B 侧快照，避免合并同题的多个场景。
+    val regressionRecords: List<JSONObject> = retest.toSet().let { available ->
+        entries.filter { it.status == ComparisonStatus.REGRESSION && it.uid in available }.mapNotNull { it.b }
+    }
 }
 
 /** 同轮的播放条件。按类型保存以免文字中的分隔符导致误匹配，数字 1 和 1.0 视为相同。 */
-private data class TurnCondition(
+internal data class TurnCondition(
     val turn: Int,
     val locale: String,
     val text: String,
@@ -41,10 +46,11 @@ private data class TurnCondition(
     val noise: Double?,
     val snr: Double?,
     val interruption: List<Any?>?,
+    val manualInterrupt: Boolean,
 )
 
 /** 同一永久标识下仍需核对语种、逐轮原话以及全部已播放轮次的实际话术与参数。 */
-private data class ComparisonKey(
+internal data class ComparisonKey(
     val uid: String,
     val lang: String,
     val prompts: List<String>,
@@ -67,6 +73,7 @@ private fun JSONObject.requiredText(key: String): String? =
 private fun turnCondition(playback: JSONObject, size: Int): TurnCondition? {
     val turn = playback.finiteNumber("turn") ?: return null
     if (turn != turn.toInt().toDouble() || turn.toInt() !in 1..size) return null
+    if (playback.has("manualInterrupt") && playback.opt("manualInterrupt") !is Boolean) return null
     val scene = playback.requiredText("scene") ?: return null
     val snr = if (scene != "quiet" && !playback.isNull("snr")) playback.finiteNumber("snr") ?: return null else null
     val noise = if (scene == "quiet" || snr != null) null else {
@@ -86,12 +93,12 @@ private fun turnCondition(playback: JSONObject, size: Int): TurnCondition? {
         playback.requiredText("source") ?: return null, playback.requiredText("speaker") ?: return null,
         playback.finiteNumber("speed")?.takeIf { it > 0 } ?: return null,
         playback.finiteNumber("speech")?.takeIf { it in 0.0..1.0 } ?: return null,
-        scene, noise, snr, interruption,
+        scene, noise, snr, interruption, playback.optBoolean("manualInterrupt"),
     )
 }
 
 /** 用法：传入记录 record。返回按原有播放顺序排列的快照，旧版只有最后一轮时使用 playback，异常轮次不参与配对。 */
-private fun playedTurns(record: JSONObject): List<JSONObject> {
+internal fun playedTurns(record: JSONObject): List<JSONObject> {
     val rounds = record.optJSONArray("rounds")
     if (rounds != null && rounds.length() > 0) {
         return List(rounds.length()) { rounds.optJSONObject(it) ?: return emptyList() }
@@ -100,7 +107,7 @@ private fun playedTurns(record: JSONObject): List<JSONObject> {
 }
 
 /** 用法：传入判定记录 record，按历史题目与实际播放条件生成可比较的键，缺少快照时返回空。 */
-private fun comparisonKey(record: JSONObject): ComparisonKey? {
+internal fun comparisonKey(record: JSONObject): ComparisonKey? {
     val q = record.getJSONObject("q")
     val prompts = q.getString("prompt").lines().map(String::trim).filter(String::isNotEmpty)
     val conditions = playedTurns(record).map { turnCondition(it, prompts.size) ?: return null }
@@ -113,7 +120,7 @@ private fun comparisonKey(record: JSONObject): ComparisonKey? {
 }
 
 /** 用法：为一条记录 record 取指标 field。返回秒数或百分值，未测量时返回空，保留明确测得的零值。 */
-private fun metricValue(record: JSONObject, field: String): Double? = when (field) {
+internal fun metricValue(record: JSONObject, field: String): Double? = when (field) {
     "pass" -> if (record.optInt("score") == 1) 100.0 else 0.0
     "promptMs", "totalMs" -> record.optJSONObject("playback")?.optJSONObject("timing")?.finiteNumber(field)
         ?.takeIf { it >= 0.0 }?.div(1000.0)
@@ -151,17 +158,21 @@ private fun comparisonMetrics(rows: List<ComparisonEntry>): Map<String, PairedMe
     }
 }
 
-/**
- * 用法：传入当前整库 bank、分组字段 field（固件或批次）以及 A、B 两组名称 a、b。
- * 返回严格配对、各指标有效样本及退步复测题单。按记录保存顺序保留同一条件下的最后一次有效判定。
- * 通过、部分通过、失败依次为 1、2、3。阻塞和不适用不挤掉以前的有效数据，不把已删题加入复测。
- */
-internal fun compareFirmware(bank: QuestionBank, field: String, a: String, b: String): ComparisonReport {
+/** 按同一组播放条件保存两侧所有有效记录，unmatched 非空表示该项只展示不统计。 */
+internal data class MatchedRuns(
+    val uid: String,
+    val a: List<JSONObject>,
+    val b: List<JSONObject>,
+    val unmatched: ComparisonStatus? = null,
+)
+
+/** 用法：传入整库 bank、固件或批次字段 field 和两个分组 a、b。返回按保存顺序配对的历史及排除的判定数。 */
+internal fun matchedRuns(bank: QuestionBank, field: String, a: String, b: String): Pair<List<MatchedRuns>, Int> {
     require(field == "firmware" || field == "batch")
     require(a.isNotBlank() && b.isNotBlank() && a != b)
-    val left = linkedMapOf<ComparisonKey, JSONObject>()
-    val right = linkedMapOf<ComparisonKey, JSONObject>()
-    val rows = mutableListOf<ComparisonEntry>()
+    val left = linkedMapOf<ComparisonKey, MutableList<JSONObject>>()
+    val right = linkedMapOf<ComparisonKey, MutableList<JSONObject>>()
+    val rows = mutableListOf<MatchedRuns>()
     var excluded = 0
     for (record in bank.records) {
         val group = record.getJSONObject("env").optString(field).trim()
@@ -173,24 +184,46 @@ internal fun compareFirmware(bank: QuestionBank, field: String, a: String, b: St
         val key = comparisonKey(record)
         if (key == null) {
             val uid = record.getJSONObject("q").getString("uid")
-            rows += ComparisonEntry(uid, record.takeIf { group == a }, record.takeIf { group == b }, ComparisonStatus.INCOMPLETE)
-        } else if (group == a) left[key] = record else right[key] = record
+            rows += MatchedRuns(uid, listOfNotNull(record.takeIf { group == a }),
+                listOfNotNull(record.takeIf { group == b }), ComparisonStatus.INCOMPLETE)
+        } else {
+            val side = if (group == a) left else right
+            side.getOrPut(key) { mutableListOf() }.add(record)
+        }
     }
     val leftIds = left.keys.mapTo(mutableSetOf()) { it.uid }
     val rightIds = right.keys.mapTo(mutableSetOf()) { it.uid }
     for (key in left.keys + right.keys) {
-        val first = left[key]
-        val second = right[key]
+        val first = left[key].orEmpty()
+        val second = right[key].orEmpty()
+        val unmatched = when {
+            first.isNotEmpty() && second.isNotEmpty() -> null
+            key.uid in leftIds && key.uid in rightIds -> ComparisonStatus.CHANGED
+            else -> ComparisonStatus.ONE_SIDE
+        }
+        rows += MatchedRuns(key.uid, first, second, unmatched)
+    }
+    return rows to excluded
+}
+
+/**
+ * 用法：传入当前整库 bank、分组字段 field（固件或批次）以及 A、B 两组名称 a、b。
+ * 返回严格配对、各指标有效样本及退步复测题单。按记录保存顺序保留同一条件下的最后一次有效判定。
+ * 通过、部分通过、失败依次为 1、2、3。阻塞和不适用不挤掉以前的有效数据，不把已删题加入复测。
+ */
+internal fun compareFirmware(bank: QuestionBank, field: String, a: String, b: String): ComparisonReport {
+    val (groups, excluded) = matchedRuns(bank, field, a, b)
+    val rows = groups.map { group ->
+        val first = group.a.lastOrNull()
+        val second = group.b.lastOrNull()
         val status = when {
-            first == null || second == null -> if (key.uid in leftIds && key.uid in rightIds) {
-                ComparisonStatus.CHANGED
-            } else ComparisonStatus.ONE_SIDE
+            first == null || second == null -> requireNotNull(group.unmatched)
             first.getInt("score") < second.getInt("score") -> ComparisonStatus.REGRESSION
             first.getInt("score") > second.getInt("score") -> ComparisonStatus.IMPROVED
             second.getInt("score") == 1 -> ComparisonStatus.PASSED
             else -> ComparisonStatus.STILL_FAILING
         }
-        rows += ComparisonEntry(key.uid, first, second, status)
+        ComparisonEntry(group.uid, first, second, status)
     }
     val retest = rows.filter { it.status == ComparisonStatus.REGRESSION && it.uid in bank.byId }.map { it.uid }.distinct()
     return ComparisonReport(rows.sortedBy { it.status }, comparisonMetrics(rows), retest, excluded)

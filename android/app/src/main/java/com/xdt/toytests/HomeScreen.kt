@@ -30,6 +30,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -142,8 +144,8 @@ private fun ContinueCard(head: Checkpoint, bank: QuestionBank, resume: () -> Uni
                     if (info.isNotEmpty()) Text(info.joinToString(" · "))
                     Text(if (deleting) tr("将清除这次的草稿和待判定项目，保留正式记录及方案。",
                         "This removes drafts and pending items for this session. Saved results and suites are kept.")
-                    else tr("恢复到上次的位置。不会自动播放或开麦，点击「自动」并确认后才会重新监听。",
-                        "Return to the saved position. Playback and the mic stay off until you confirm Auto."))
+                    else tr("回到上次的位置，不自动播放或开麦。确认继续人工操作或重新启动自动对话后，才会开始播放和监听。",
+                        "Return without playback or the mic. Confirm a pending action or restart Auto to play and listen."))
                 }
             },
             confirmButton = { TextButton(onClick = {
@@ -169,7 +171,9 @@ internal fun HomeScreen(
     val date = today.format(DateTimeFormatter.ofPattern(if (english) "EEE, MMM d" else "M月d日  EEEE",
         if (english) Locale.US else Locale.CHINA))
     val rows = remember(today, bank) { bank.records.filter { it.optString("time").startsWith(today.toString()) } }
-    val failed = remember(bank) { failedQuestions(bank) }
+    val failed by produceState<Int?>(null, bank) {
+        value = withContext(Dispatchers.Default) { pendingFailureCount(bank) }
+    }
     val quick = remember(bank) { bank.questions.filter { it.optBoolean("quick") } }
     var picking by rememberSaveable { mutableStateOf(false) }
     var seeAll by rememberSaveable { mutableStateOf(false) }
@@ -219,9 +223,7 @@ internal fun HomeScreen(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 HomeAction(Icons.Rounded.Replay, tr("失败复测", "Retest failures"),
-                    tr("最近失败 ${failed.size} 题", "${failed.size} failed questions")) {
-                    if (failed.isNotEmpty()) choose(failed) else model.notice = "暂无需要复测的失败题目"
-                }
+                    tr("待复测 ${failed ?: "…"} 项", "${failed ?: "…"} pending")) { navigate(9) }
                 HomeAction(Icons.AutoMirrored.Rounded.CompareArrows, tr("固件对比", "Compare"), tr("版本或批次 A/B", "Firmware or batch")) { navigate(6) }
             }
         }

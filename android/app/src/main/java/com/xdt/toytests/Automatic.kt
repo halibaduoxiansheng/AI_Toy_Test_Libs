@@ -26,15 +26,20 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import org.json.JSONObject
 
-/** 用法：传入清单题数 count、题库 bank、当前计划 plan、可选保存方案 save、取消 dismiss 和开始 begin 回调。单题 count 为零，无返回值。 */
+/** 用法：传入清单题数 count、题库 bank、当前计划 plan、首次启动题号 ids、可选保存方案 save、取消 dismiss 和开始 begin 回调。单题 count 为零，无返回值。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RunOptions(
     count: Int, bank: QuestionBank, dismiss: () -> Unit, plan: TestPlan? = null,
-    save: ((AdvanceMode, Int, TimingPolicy) -> Unit)? = null, begin: (AdvanceMode, Int, TimingPolicy) -> Unit,
+    ids: List<String> = emptyList(), save: ((AdvanceMode, Int, TimingPolicy) -> Unit)? = null,
+    begin: (AdvanceMode, Int, TimingPolicy, JSONObject, Set<String>) -> Unit,
 ) {
     val prefs = preferences(LocalContext.current)
+    val env = rememberEnvironment(plan?.environment ?: bank.environment)
+    val manual = remember(ids, bank) { interactiveIds(ids, bank) }
+    val later = rememberSaveable { mutableStateOf(false) }
     var mode by rememberSaveable { mutableStateOf(plan?.preferredMode?.takeUnless { it == AdvanceMode.MANUAL } ?: AdvanceMode.QUESTION) }
     var quiet by rememberSaveable { mutableIntStateOf(plan?.quietMs ?: prefs.getInt("quietMs", 2000)) }
     var savedPolicy by rememberSaveable { mutableStateOf((plan?.timing ?: TimingPolicy()).toJson().toString()) }
@@ -45,6 +50,7 @@ internal fun RunOptions(
         title = { Text(if (count > 0) tr("测试清单 · $count 题", "Playlist · $count") else tr("自动对话", "Auto conversation")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (plan == null) EnvironmentFields(env)
                 if (count > 0) {
                     for ((key, name) in listOf(
                         AdvanceMode.MANUAL to tr("手动播放", "Manual playback"),
@@ -64,18 +70,24 @@ internal fun RunOptions(
                     }
                 }
                 if (mode != AdvanceMode.MANUAL) {
-                    Text(tr("回话结束后的安静时长", "Silence after a reply"), fontWeight = FontWeight.Bold)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (seconds in listOf(1, 2, 3, 4, 5)) {
-                            FilterChip(quiet == seconds * 1000, onClick = { quiet = seconds * 1000 },
-                                label = { Text(tr("$seconds 秒", "$seconds s")) })
+                    HandlingChoice(manual.size, later)
+                    if (plan?.replay?.isNotEmpty() == true) {
+                        Text(tr("复测沿用各轮原有的安静时长、计时和打断设置。", "Retests use the recorded timing and interruption settings."))
+                    } else {
+                        Text(tr("回话结束后的安静时长", "Silence after a reply"), fontWeight = FontWeight.Bold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (seconds in listOf(1, 2, 3, 4, 5)) {
+                                FilterChip(quiet == seconds * 1000, onClick = { quiet = seconds * 1000 },
+                                    label = { Text(tr("$seconds 秒", "$seconds s")) })
+                            }
                         }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(tr("计时阈值与自动打断", "Timing and interruptions"))
+                            Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
+                        }
+                        if (expanded) TimingEditor(bank, timing) { savedPolicy = it.toJson().toString() }
+                        LiveStepNotice(timing)
                     }
-                    TextButton(onClick = { expanded = !expanded }) {
-                        Text(tr("计时阈值与自动打断", "Timing and interruptions"))
-                        Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
-                    }
-                    if (expanded) TimingEditor(bank, timing) { savedPolicy = it.toJson().toString() }
                     Text(tr("每轮播完才打开麦克风。检测到回话并持续安静后推进，15 秒没听到回话会暂停。仅在本机分析声音，不保存录音、不上传、不自动打分。",
                         "The mic listens after each prompt. Playback advances after a reply and silence, or pauses after 15 seconds without a reply. Audio stays in memory on this device. You assign all results."))
                     Text(tr("旁人说话或嘈杂背景可能影响检测。请先完成操作准备，危险情境只做模拟。",
@@ -86,8 +98,8 @@ internal fun RunOptions(
         },
         confirmButton = {
             Button(onClick = {
-                prefs.edit { putInt("quietMs", quiet) }
-                begin(mode, quiet, timing)
+                if (plan?.replay.isNullOrEmpty()) prefs.edit { putInt("quietMs", quiet) }
+                begin(mode, quiet, timing, JSONObject(env.value), if (mode != AdvanceMode.MANUAL && later.value) manual else emptySet())
             }) { Text(tr("开始测试", "Start")) }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(tr("取消", "Cancel")) } },
@@ -95,11 +107,11 @@ internal fun RunOptions(
 }
 
 /**
- * 用法：实测页传入当前题 uid、控制器 reader、计划 plan、可空话术 line 和换轮回调 advance。
+ * 用法：实测页传入当前题 uid、控制器 reader、计划 plan、可空话术 line、安静时长 quietMs（毫秒）和换轮回调 advance。
  * 无返回值。只有用户主动开始、已获麦克风权限、处在前台且当前题匹配时，才消费一次自动播放请求。
  */
 @Composable
-internal fun AutoPlayback(uid: String, reader: Reader, plan: TestPlan, line: SpeechLine?, advance: () -> Unit) {
+internal fun AutoPlayback(uid: String, reader: Reader, plan: TestPlan, line: SpeechLine?, quietMs: Int, advance: () -> Unit) {
     val activity = LocalActivity.current as ComponentActivity
     val view = LocalView.current
     var denied by rememberSaveable { mutableStateOf(false) }
@@ -120,14 +132,14 @@ internal fun AutoPlayback(uid: String, reader: Reader, plan: TestPlan, line: Spe
             permission.launch(Manifest.permission.RECORD_AUDIO)
         } else if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             plan.requested = null
-            reader.automatic(line, plan.quietMs)
+            reader.automatic(line, quietMs)
         } else {
             plan.stop()
         }
     }
     val currentAdvance by rememberUpdatedState(advance)
-    LaunchedEffect(reader.phase) {
-        if (reader.phase == "complete" && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) currentAdvance()
+    LaunchedEffect(reader.phase, line) {
+        if (line != null && reader.phase == "complete" && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) currentAdvance()
     }
     val running = reader.phase in listOf("reading", "calibrating", "waiting", "speaking", "silence", "complete")
     DisposableEffect(running, view) {
@@ -143,9 +155,9 @@ internal fun AutoPlayback(uid: String, reader: Reader, plan: TestPlan, line: Spe
     }
 }
 
-/** 用法：传入当前 reader、清单计划 plan 和手动推进的 advance 回调。无返回值，始终固定在实测页顶部。 */
+/** 用法：传入播放器 reader、计划 plan、推进回调 advance 和当前轮安静时长 quietMs（毫秒）。无返回值，固定在实测页顶部。 */
 @Composable
-internal fun AutoStatus(reader: Reader, plan: TestPlan, advance: () -> Unit) {
+internal fun AutoStatus(reader: Reader, plan: TestPlan, advance: () -> Unit, quietMs: Int) {
     val phase = reader.phase
     val paused = phase in listOf("timeout", "noisy", "interrupted", "unavailable", "held")
     val label = when (phase) {
@@ -153,7 +165,7 @@ internal fun AutoStatus(reader: Reader, plan: TestPlan, advance: () -> Unit) {
         "calibrating" -> tr("校准背景音", "Calibrating")
         "waiting" -> tr("等待玩具回话", "Listening for reply")
         "speaking" -> tr("检测到回话", "Reply detected")
-        "silence" -> tr("等待安静 ${plan.quietMs / 1000} 秒", "Waiting for ${plan.quietMs / 1000} s silence")
+        "silence" -> tr("等待安静 ${quietMs / 1000} 秒", "Waiting for ${quietMs / 1000} s silence")
         "timeout" -> tr("15 秒未听到回话，已暂停", "No reply in 15 s · Paused")
         "noisy" -> tr("长时间未安静，已暂停", "Continuous sound · Paused")
         "unavailable" -> tr("麦克风不可用，已暂停", "Microphone unavailable")
@@ -206,8 +218,8 @@ internal fun PendingReview(model: ToyModel, bank: QuestionBank) {
                 items(pending, key = { it }) { uid ->
                     val q = bank.byId.getValue(questionUid(uid))
                     val slot = uid.substringAfter('@', "").toIntOrNull()
-                    val condition = slot?.let { plan.suite?.condition(it) }
-                    val detail = if (condition != null) "\n#${slot + 1} · ${conditionLabel(condition)}" else ""
+                    val condition = plan.replayTurn(uid, 0)?.condition ?: slot?.let { plan.suite?.condition(it) }
+                    val detail = if (condition != null && slot != null) "\n#${slot + 1} · ${conditionLabel(condition)}" else ""
                     val number = (if (q.getString("lang") == "zh") "CN-" else "EN-") + q.getString("id")
                     Text("$number   ${q.getString("title")}$detail", Modifier.fillMaxWidth().clickable { model.review(uid) }
                         .padding(vertical = 14.dp))
